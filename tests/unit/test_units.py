@@ -256,6 +256,11 @@ def test_row_of_a_release():
     magnet = row({"title": "X - S1E1-13 - 2026 DUB HEVC WEBRip 1080p", "tracker": "K", "size": "7.1 GB"}, {})
     assert magnet["columns"]["Episodes"] == "1-13, not verified" and magnet["columns"]["Tracker"] == "K"
     assert magnet["sound_inside"] is None and magnet["columns"]["Size"] == "7.1 GB"
+    # HWP stands for XviD of a low resolution, but what is stated is worth more.
+    old = row({"title": "X [RUS(int), JAP+Sub] [2026, WEBRip] [HWP]", "tracker": "T"}, {"files": files("{}.avi", [1, 2])})
+    assert (old["columns"]["Format"], old["columns"]["Resolution"]) == ("XviD", "480p")
+    stated = row({"title": "X [HWP] [720p] [H.264]", "tracker": "T"}, {})["columns"]
+    assert (stated["Format"], stated["Resolution"]) == ("H.264", "720p")
     # An address that would break the table is not made a link.
     assert row(release | {"page": "javascript:x"}, {})["columns"]["Tracker"] == "T"
     assert row(release | {"page": "https://t.example/a|b"}, {})["columns"]["Tracker"] == "T"

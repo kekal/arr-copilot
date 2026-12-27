@@ -95,8 +95,9 @@ Choice. Show the suitable releases always as one table, a single release too:
 {RELEASE_RULES}
 Below the table write briefly only what matters for the choice: the rows are first, second and so on.
 The studio is often given away by the folders of the tracks in separate_tracks. In titles on RuTracker RUS(int) means \
-a track inside the video file, RUS(ext) separate files next to the video. Warn about sound in separate files before \
-the choice: it will not be inside the video, import_files will ask Sonarr to put the tracks next to the episodes and \
+a track inside the video file, RUS(ext) separate files next to the video. HWP means a release for old hardware \
+players: XviD of about 480p, and the server writes these values when nothing states the real ones. \
+Warn about sound in separate files before the choice: it will not be inside the video, import_files will ask Sonarr to put the tracks next to the episodes and \
 will tell which ones fit. Mention a release without video in one line, not in the \
 table.
 If the title, the description and the files contradict each other, believe the files and write about the difference \

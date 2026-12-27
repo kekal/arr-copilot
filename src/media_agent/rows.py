@@ -19,6 +19,8 @@ RESOLUTION = re.compile(
 # "WEB-DL 1080 H.265": some titles leave the letter out.
 BARE_HEIGHT = re.compile(r"\b(2160|1080|720)\b")
 ULTRA_HD = re.compile(r"(?i)\b(4k|uhd)\b")
+# A release for hardware players: XviD in AVI, usually 704x396. Counts only when nothing states the real values.
+HARDWARE_PLAYERS = re.compile(r"(?i)\bhwp\b")
 HEIGHTS = (2160, 1440, 1080, 720, 576, 540, 480, 360)
 # RUS(int) is a track inside the video, RUS(ext) a file next to it.
 INSIDE, OUTSIDE = re.compile(r"(?i)\(int\b"), re.compile(r"(?i)\(ext\b")
@@ -106,7 +108,9 @@ def row(release: dict, answer: dict) -> dict:
     """`release` is what the search gave, `answer` the files and the description. The rest is for the agent."""
     title, files = release["title"], answer.get("files") or []
     texts = (title, " ".join(f["name"] for f in files), answer.get("description") or "", release.get("quality") or "")
-    lines = height(*texts)
+    video, lines = video_format(*texts), height(*texts)
+    if HARDWARE_PLAYERS.search(title):
+        video, lines = video or "XviD", lines or 480
     numbers, count = episodes(files) if files else episodes_in_title(title)
     if files and not numbers:
         numbers = plural(count, "file")
@@ -118,7 +122,7 @@ def row(release: dict, answer: dict) -> dict:
     return {
         "columns": {
             "Tracker": f"[{tracker}]({link})" if link else tracker,
-            "Format": video_format(*texts),
+            "Format": video,
             "Resolution": f"{lines}p" if lines else None,
             "Size": answer.get("size") or release.get("size"),
             "Episodes": numbers,
@@ -127,7 +131,7 @@ def row(release: dict, answer: dict) -> dict:
         "seeders": release.get("seeders"),
         "_order": (
             0 if (lines or 0) >= 1080 else 1,
-            {"H.265": 0, "H.264": 1}.get(video_format(*texts), 2),
+            {"H.265": 0, "H.264": 1}.get(video, 2),
             {True: 0, None: 1, False: 2}[sound_inside(title, bool(files), separate)],
             -count,
             -(release.get("seeders") or 0),
