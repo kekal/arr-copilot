@@ -1,5 +1,7 @@
 *
 !src
+!bridge.ps1
+!bridge.sh
 !patches
 !requirements.lock
 **/__pycache__

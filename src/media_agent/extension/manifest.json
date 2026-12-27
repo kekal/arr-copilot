@@ -1,0 +1,67 @@
+{
+  "manifest_version": "0.3",
+  "name": "media-agent",
+  "display_name": "media-agent",
+  "version": "1.0.0",
+  "description": "Search, download and import series through Sonarr, Jackett and qBittorrent.",
+  "long_description": "Connects Claude to the media-agent server on the local network. The server does all the work; this extension only passes the messages on.",
+  "author": {
+    "name": "kekal",
+    "url": "https://github.com/kekal"
+  },
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/kekal/arr-copilot.git"
+  },
+  "server": {
+    "type": "binary",
+    "entry_point": "bridge.ps1",
+    "mcp_config": {
+      "command": "/bin/bash",
+      "args": [
+        "${__dirname}/bridge.sh",
+        "${user_config.url}"
+      ],
+      "env": {
+        "MCP_TOKEN": "${user_config.token}"
+      },
+      "platform_overrides": {
+        "win32": {
+          "command": "powershell.exe",
+          "args": [
+            "-NoProfile",
+            "-ExecutionPolicy",
+            "Bypass",
+            "-File",
+            "${__dirname}/bridge.ps1",
+            "-Url",
+            "${user_config.url}"
+          ]
+        }
+      }
+    }
+  },
+  "tools_generated": true,
+  "user_config": {
+    "url": {
+      "type": "string",
+      "title": "Address of the server",
+      "description": "For example http://192.168.0.10:8765/mcp",
+      "required": true
+    },
+    "token": {
+      "type": "string",
+      "title": "Access key",
+      "description": "The value of MCP_TOKEN from the settings of the server",
+      "sensitive": true,
+      "required": true
+    }
+  },
+  "compatibility": {
+    "platforms": [
+      "win32",
+      "darwin",
+      "linux"
+    ]
+  }
+}

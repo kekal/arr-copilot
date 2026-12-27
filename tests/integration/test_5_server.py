@@ -1,7 +1,10 @@
 """Access, secrets, restarts."""
 
 import asyncio
+import io
+import json
 import os
+import zipfile
 
 import httpx
 
@@ -29,6 +32,21 @@ async def test_access(stand):
         assert answer.status_code == 403
         health = await client.get(f"{AGENT}/health")
         assert (health.status_code, health.text) == (200, "ok")
+
+
+async def test_extension_for_the_app(stand):
+    """The server gives an installable file with its own address and without any key."""
+    async with httpx.AsyncClient() as client:
+        answer = await client.get(f"{AGENT}/media-agent.mcpb")
+        assert (await client.get(f"{AGENT}/media-agent.mcpb", headers={"Host": "evil.example"})).status_code == 421
+    archive = zipfile.ZipFile(io.BytesIO(answer.content))
+    manifest = json.loads(archive.read("manifest.json"))
+    assert manifest["user_config"]["url"]["default"] == f"{AGENT}/mcp"
+    assert set(archive.namelist()) == {"manifest.json", "bridge.ps1", "bridge.sh"}
+    config = manifest["server"]["mcp_config"]
+    assert "${__dirname}/bridge.sh" in config["args"]
+    assert "${__dirname}/bridge.ps1" in config["platform_overrides"]["win32"]["args"]
+    assert TOKEN.encode() not in b"".join(archive.read(name) for name in archive.namelist())
 
 
 async def test_texts_and_hints_for_the_agent(agent, stand):

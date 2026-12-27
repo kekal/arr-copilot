@@ -3,18 +3,21 @@
 import asyncio
 import contextlib
 import hmac
+import io
 import json
 import logging
 import sys
 import time
+import zipfile
 from concurrent.futures import ThreadPoolExecutor
+from importlib import resources
 from typing import Any
 
 import uvicorn
 from mcp.server.mcpserver import Context, MCPServer
 from mcp.server.transport_security import TransportSecuritySettings
 from starlette.requests import Request
-from starlette.responses import PlainTextResponse
+from starlette.responses import PlainTextResponse, Response
 from starlette.types import ASGIApp, Receive, Scope, Send
 
 from . import instructions
@@ -27,11 +30,14 @@ from .tools import grab, imports, logs, search, settings
 
 log = logging.getLogger(__name__)
 SHUTDOWN_SECONDS = 5
+# The extension holds no secrets: the access key is typed into the app.
+EXTENSION = "/media-agent.mcpb"
+OPEN_PATHS = {"/health", EXTENSION}
 LOGGED = 1000
 
 
 class Guard:
-    """Only addresses of the local network, and `Authorization: Bearer <MCP_TOKEN>` for everything except /health."""
+    """Only addresses of the local network, and `Authorization: Bearer <MCP_TOKEN>` for everything except OPEN_PATHS."""
 
     def __init__(self, app: ASGIApp, token: str, allowed_hosts: tuple[str, ...]):
         self._app = app
@@ -39,7 +45,7 @@ class Guard:
         self._expected = f"Bearer {token}".encode()
 
     async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
-        if scope["type"] == "http" and scope["path"] != "/health":
+        if scope["type"] == "http" and scope["path"] not in OPEN_PATHS:
             host = dict(scope["headers"]).get(b"host", b"").decode("latin-1")
             if not is_local(host) and host_name(host) not in self._allowed_hosts:
                 log.warning("Rejected a request to %s: not an address of the local network", one_line(repr(host)))
@@ -80,6 +86,19 @@ def one_line(text: str) -> str:
     return cut(" ".join(text.split()), LOGGED)
 
 
+def build_extension(url: str) -> bytes:
+    """The installable extension for the Claude app: a zip with the manifest and the bridges."""
+    folder = resources.files(__package__ or "media_agent") / "extension"
+    manifest = json.loads((folder / "manifest.json").read_text("utf-8"))
+    manifest["user_config"]["url"]["default"] = url
+    packed = io.BytesIO()
+    with zipfile.ZipFile(packed, "w", zipfile.ZIP_DEFLATED) as archive:
+        archive.writestr("manifest.json", json.dumps(manifest, indent=2))
+        for name in ("bridge.ps1", "bridge.sh"):
+            archive.writestr(name, (folder / name).read_bytes())
+    return packed.getvalue()
+
+
 def create_app(services: Services) -> ASGIApp:
     mcp = LoggingServer("media-agent", instructions=instructions.SERVER, log_level=None)
     for module in (search, grab, imports, settings, logs):
@@ -88,6 +107,14 @@ def create_app(services: Services) -> ASGIApp:
     @mcp.custom_route("/health", methods=["GET"])
     async def health(_: Request) -> PlainTextResponse:
         return PlainTextResponse("ok")
+
+    @mcp.custom_route(EXTENSION, methods=["GET"])
+    async def extension(request: Request) -> Response:
+        host = request.headers.get("host", "")
+        if not is_local(host) and host_name(host) not in services.config.allowed_hosts:
+            return PlainTextResponse("Invalid Host header", 421)
+        # The address the person has just opened is the right one for the app too.
+        return Response(build_extension(f"http://{host}/mcp"), media_type="application/octet-stream")
 
     app = mcp.streamable_http_app(
         # No sessions: a restart of the container does not break the connection of the client.

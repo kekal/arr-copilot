@@ -21,6 +21,8 @@ FROM python:3.13-slim@sha256:8ecf205d1da0963036b80808e1d91b2a92c6eb305ecf9e663b5
 ENV PATH=/opt/venv/bin:$PATH PYTHONPATH=/app PYTHONUNBUFFERED=1 PYTHONDONTWRITEBYTECODE=1 PYTHONUTF8=1
 COPY --from=builder /opt/venv /opt/venv
 COPY src/ /app/
+# They go into the extension for the Claude app, see build_extension.
+COPY bridge.ps1 bridge.sh /app/media_agent/extension/
 USER 10001:10001
 EXPOSE 8765
 HEALTHCHECK --interval=30s --timeout=5s --start-period=10s \

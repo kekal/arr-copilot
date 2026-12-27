@@ -40,8 +40,6 @@ Other ports, and API keys if Sonarr or Jackett ask for a login on the local netw
 
 4. Check that `docker compose logs` shows `Sonarr is available`, `Jackett is available` and `qBittorrent is available`.
 
-In Portainer: **Stacks → Add stack → Repository**, reference `refs/heads/main`, compose path `compose.yaml`, the same three variables.
-
 ## Connect a client
 
 The server speaks Streamable HTTP. A client that supports it needs only:
@@ -53,14 +51,22 @@ The server speaks Streamable HTTP. A client that supports it needs only:
 
 `TOKEN` is `MCP_TOKEN` from `.env`. Then ask the agent: "What is missing in my library?"
 
-### Clients that only start local programs
+### Claude app
 
-Such a client, for example the Claude desktop chat, needs a bridge.
+1. Open `http://SERVER_ADDRESS:8765/media-agent.mcpb` in a browser on the computer with the Claude app and save the file.
+2. In the app open **Settings → Desktop app**, press **Manage** next to Extensions, then **Advanced settings → Install Extension…** and choose the file.
+3. Enter the access key, the value of `MCP_TOKEN`. The address of the server is already filled in.
+
+The file is an extension with [bridge.ps1](bridge.ps1) for Windows and [bridge.sh](bridge.sh) for macOS and Linux inside. The app keeps its own copy, so the file can be deleted after that.
+
+### Other clients that only start local programs
+
+Such a client needs the same bridge.
 
 1. Save it on the computer with the client: [bridge.ps1](bridge.ps1) for Windows, [bridge.sh](bridge.sh) for macOS and Linux (needs `curl`).
-2. Add a block to `mcpServers` in the settings of the client, with your path, server address and token. For Claude the file is `claude_desktop_config.json`.
+2. Add a block to `mcpServers` in the settings of the client, with your path, server address and token.
 
-   Windows, `%APPDATA%\Claude\`:
+   Windows:
 
    ```json
    "media-agent": {
@@ -74,7 +80,7 @@ Such a client, for example the Claude desktop chat, needs a bridge.
    }
    ```
 
-   macOS, `~/Library/Application Support/Claude/`, or Linux, `~/.config/Claude/`:
+   macOS or Linux:
 
    ```json
    "media-agent": {
