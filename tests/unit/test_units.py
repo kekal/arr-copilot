@@ -26,6 +26,7 @@ from media_agent.facts import comment_pages, page_key
 from media_agent.jobs import Jobs
 from media_agent.journal import Journal
 from media_agent.pages import decode, describe
+from media_agent.rows import episodes, episodes_in_title, height, row, sound_inside, video_format
 from media_agent.titles import base, from_releases, originals, search_names
 from media_agent.tools.logs import line
 from media_agent.tools.search import EPISODE_SUFFIX, jackett_release, match_series, merge
@@ -237,6 +238,69 @@ async def test_a_guide_is_asked_with_care():
         assert await site.get(client, "/a", q="refuse") is None and await site.get(client, "/a", q="three") is None
         assert len(asked) == 3 and await site.get(client, "/a", q="one") == []
         assert await Site("", 0).get(client, "/a") is None and len(asked) == 3
+
+
+def files(pattern, numbers, size=1000):
+    return [{"name": pattern.format(n), "size_bytes": size} for n in numbers]
+
+
+def test_row_of_a_release():
+    release = {"title": "X [S01] (2026) WEB-DL 1080 H.265", "tracker": "T", "page": "https://t.example/1", "seeders": 5}
+    found = row(release, {"files": files("X.S01E{:02d}.1080p.mkv", range(1, 13)), "size": "2.7 GB"})
+    assert found["columns"] == {
+        "Tracker": "[T](https://t.example/1)", "Format": "H.265", "Resolution": "1080p", "Size": "2.7 GB",
+        "Episodes": "S1: 1-12",
+    }  # fmt: skip
+    assert found["sound_inside"] is True and found["seeders"] == 5
+    # Only a magnet link: everything comes from the title.
+    magnet = row({"title": "X - S1E1-13 - 2026 DUB HEVC WEBRip 1080p", "tracker": "K", "size": "7.1 GB"}, {})
+    assert magnet["columns"]["Episodes"] == "1-13, not verified" and magnet["columns"]["Tracker"] == "K"
+    assert magnet["sound_inside"] is None and magnet["columns"]["Size"] == "7.1 GB"
+    # An address that would break the table is not made a link.
+    assert row(release | {"page": "javascript:x"}, {})["columns"]["Tracker"] == "T"
+    assert row(release | {"page": "https://t.example/a|b"}, {})["columns"]["Tracker"] == "T"
+
+
+def test_order_of_releases():
+    def order(title, count=12, seeders=1, **answer):
+        release = {"title": title, "tracker": "T", "seeders": seeders}
+        return row(release, {"files": files("{:02d}.mkv", range(1, count + 1)), **answer})["_order"]
+
+    separate = [{"kind": "audio", "folder": "RUS Sound", "files": 12}]
+    expected = [
+        order("2160p HEVC", seeders=9), order("1080p x265", seeders=2), order("1080p HEVC", count=11, seeders=99),
+        order("1080p HEVC [RUS(ext)]", count=24, separate_tracks=separate), order("1080p AVC", seeders=500),
+        order("1080p", seeders=900), order("720p x265", seeders=999), order("720p H.264"), order("no resolution"),
+    ]  # fmt: skip
+    assert expected == sorted(expected)
+
+
+def test_what_titles_and_files_tell():
+    assert [height(t) for t in ("1920x800", "4K HDR", "720p", "1280x720", "2026", "x265")] == [
+        1080,
+        2160,
+        720,
+        720,
+        None,
+        None,
+    ]
+    assert video_format("no", "a.h264.mkv", "HEVC") == "H.264" and video_format("AVI XviD") == "XviD"
+    names = files("[Group] Name 2 - {:02d} [1080p x265 10bit][AABBCCDD].mkv", range(1, 4))
+    assert episodes(names) == ("1-3", 3)
+    # A short extra is not an episode.
+    assert episodes([*names, {"name": "NCOP.mkv", "size_bytes": 10}]) == ("1-3", 3)
+    assert episodes(files("S02E{:02d}.mkv", [1, 2, 5])) == ("S2: 1-2, 5", 3)
+    assert episodes(files("same{}.mkv", ["", " a"])) == (None, 2)
+    assert episodes(files("v{}.mkv", [2])) == (None, 1) and episodes(files("Name - ep {}.mkv", [7])) == ("7", 1)
+    assert row({"title": "X", "tracker": "T"}, {"files": files("v{}.mkv", [2])})["columns"]["Episodes"] == "1 file"
+    assert episodes_in_title("X (1998-2000) [01-05 of 26] 1080p") == ("1-5", 5) and episodes_in_title("X 1080p") == (
+        None,
+        0,
+    )
+    assert [sound_inside(t, True, False) for t in ("[RUS(int), JAP+Sub]", "[RUS(ext)]", "[JAP+Sub]", "raw", "Raw+Rus")] == [
+        True, False, False, False, True,
+    ]  # fmt: skip
+    assert sound_inside("X", True, True) is False and sound_inside("X", False, False) is None
 
 
 def test_torrent():

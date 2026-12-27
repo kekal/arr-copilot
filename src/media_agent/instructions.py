@@ -6,19 +6,25 @@ text is the answer of `guide`, SERVER is a digest of it, and the tools a convers
 
 LANGUAGE = """\
 Talk to the person in the language of the conversation. The texts of this server are in English: translate the \
-headers and the plain words of tables and cards, always in the same way, and keep names, numbers, codes and dates as \
+headers and the plain words of tables, always in the same way, and keep names, numbers, codes and dates as \
 they are."""
 
-CARD = """\
-1. Season 2, episodes 1-8 of 8
-WEB-DL 1080p, H.264, 24 GB
-Sound: Studio A (several voices), original
-Subtitles: Russian, English
-Seeders: 45, Tracker A
-Already in the library: episodes 1-4
-Mark an unknown field or a part of it as "not stated", for example "original: not stated". Mark episodes that do not \
-come from the list of files as "not verified". If the files cannot be matched with episodes, say how many there are \
-and what they are called, for example "3 files: parts 1-3, episodes not verified"."""
+RELEASE_TABLE = """\
+| Tracker | Format | Resolution | Size | Episodes | Translation | Subtitles |
+| --- | --- | --- | --- | --- | --- | --- |
+| [Tracker A](https://a.example/1) | H.265 | 1080p | 2.9 GB | S1: 1-12 | Studio A, several voices, inside; original | \
+Russian inside |
+| [Tracker B](https://b.example/2) | H.264 | 1080p | 10.8 GB | 1-12 | Studio B, separate files; original | Russian, \
+separate files |"""
+
+RELEASE_RULES = """\
+Take the first five columns from row.columns word for word, the link in Tracker included. Correct Episodes only when \
+the files and the library show other numbers. You fill in the last two. Translation: who translated and how (dubbing, \
+several voices, one voice), which tracks there are and whether each is inside the video or in separate files. \
+Subtitles: languages and where they are. Write "not stated" in a cell you know nothing about. Drop a column in which \
+no row has anything, and add no columns of your own. Keep the order of the \
+answer: the server puts 1080p and higher first, then H.265 before H.264, then sound inside the video, then more \
+episodes, then more seeders."""
 
 SERIES_TABLE = """\
 | Series | Have | Aired | Missing |
@@ -41,7 +47,7 @@ The way of a series. Keep in mind which step you are at:
 add_series.
 2. search_start and job_status: the search.
 3. release_details: files and description of the suitable releases.
-4. Cards for the person. Stop here and wait for the choice.
+4. The table of releases for the person. Stop here and wait for the choice.
 5. grab_release: the download. What was downloaded is not in the library yet.
 6. downloads: the progress. You will not learn about its end by yourself: suggest coming back to the import later.
 7. pending_imports: what Sonarr has downloaded but could not import by itself. It often does not recognise a release \
@@ -57,8 +63,8 @@ these columns, a single series too:
 Take the values from card word for word; do not change, drop or add columns, keep the order of the rows. "Have" is the \
 last episode with a file, "Aired" the last one that has come out, both with the number and the date; "nothing" means \
 that there are none. "Missing" are the episodes from the section Wanted; do not look for other gaps and do not mention \
-them unless the person asks. Write everything else below the table. Releases have cards of their own, this table is \
-not for them.
+them unless the person asks. Write everything else below the table. Releases have a table of their own, see \
+"Choice".
 
 Do not trust the numbers. The season and the episodes in the title of a release and in the guess of Sonarr are often \
 wrong. Sonarr puts the first season when it could not find out the real one. A second season may be called like a \
@@ -82,17 +88,19 @@ once, without asking. A suitable release has the episodes the person needs: sing
 season. Drop what does not fit, then ask for the files and the description of the rest. If something suits but looks \
 doubtful, search in Jackett as well. Do not drop a release with an unfamiliar title: compare the number of files with \
 the number of episodes of the season and say that this is a guess. If a season was asked for, mention single episodes \
-in one line, without cards.
+in one line, not in the table.
 
-Choice. Show cards of one kind:
-{CARD}
+Choice. Show the suitable releases always as one table, a single release too:
+{RELEASE_TABLE}
+{RELEASE_RULES}
+Below the table write briefly only what matters for the choice: the rows are first, second and so on.
 The studio is often given away by the folders of the tracks in separate_tracks. In titles on RuTracker RUS(int) means \
 a track inside the video file, RUS(ext) separate files next to the video. Warn about sound in separate files before \
 the choice: it will not be inside the video, import_files will ask Sonarr to put the tracks next to the episodes and \
-will tell which ones fit. If the description could not be read, give a link to the page below the card. Mention a \
-release without video in one line, without a card.
+will tell which ones fit. Mention a release without video in one line, not in the \
+table.
 If the title, the description and the files contradict each other, believe the files and write about the difference \
-below the card. A quality below the profile of the series does not prevent the download and the import, but warn about \
+below the table. A quality below the profile of the series does not prevent the download and the import, but warn about \
 it. Download only what the person has chosen, and name the real episodes of the release. If the person has named the \
 release in advance, for example "the same as before", and it was found without doubt, that is already the choice.
 
@@ -145,7 +153,7 @@ the conversation, do not call it again: the text is always the same.
 Services. Sonarr keeps the library, searches and imports. Jackett searches the trackers directly. qBittorrent downloads \
 and seeds.
 
-The way: series_overview, search_start and job_status, release_details, cards for the person and the choice, \
+The way: series_overview, search_start and job_status, release_details, the table of releases and the choice of the person, \
 grab_release, downloads, pending_imports, import_files or remove_from_queue. What is missing in the whole library is \
 shown by wanted.
 
@@ -153,6 +161,7 @@ The main points:
 - Always show series as one table from the field card: Series, Have, Aired, Missing.
 - Do not trust the numbers of seasons and episodes in titles and in the guesses of Sonarr, compare with the files and \
 the library.
+- Always show releases as one table from release_details, in its order.
 - Download only what the person has chosen.
 - The person decides about replacing a file and about any doubt at the import.
 - The automation of Sonarr is not your concern.
@@ -164,7 +173,7 @@ READ_GUIDE = "If this conversation has no answer of guide yet, call guide first,
 TOOLS = {
     "guide": (
         "How to work with all the commands: the roles of the services, the way from the search to the import, the rules "
-        "and the look of a card. Call it once, before any other command. The answer is always the same: if it is already "
+        "and the look of the tables. Call it once, before any other command. The answer is always the same: if it is already "
         "in the conversation, a second call gives nothing and only spends tokens."
     ),
     "series_overview": (
@@ -189,7 +198,7 @@ TOOLS = {
         "The command only reads and starts no search. The list can have hundreds of episodes: do not search for "
         "everything, ask which series to start with. Before a search check pending_imports and downloads: a missing "
         "episode may already be downloading or waiting for an import. Then the usual way: search_start for one season, "
-        "cards, the choice of the person."
+        "the table of releases, the choice of the person."
     ),
     "search_start": (
         READ_GUIDE
@@ -212,7 +221,9 @@ TOOLS = {
     "release_details": (
         "Shows the files of a release and the lines of its description: video, sound, translation, subtitles. Call it after "
         "dropping what does not fit, for the releases you are going to show. Find out the real episodes from the files, not "
-        f"from the title. Then show the person cards of this kind and wait for the choice:\n{CARD}"
+        f"from the title. Pass every suitable release in one call, up to 12, those of a second search in more: the answer is one sorted "
+        "table without repeats. Then show "
+        f"the person this table and wait for the choice:\n{RELEASE_TABLE}\n{RELEASE_RULES}"
     ),
     "grab_release": (
         "Downloads the release that the person has chosen. For a release from Sonarr pass all the episodes it really has. "
@@ -225,7 +236,7 @@ TOOLS = {
         READ_GUIDE
         + "Shows the progress of series downloads in qBittorrent. A finished download stays here after the import too: it is "
         "being seeded. Whether it waits for an import is shown by pending_imports. A release with a magnet link shows its "
-        "files only here, with hash: right after grab_release compare them with the card and tell the person about a "
+        "files only here, with hash: right after grab_release compare them with the table and tell the person about a "
         "difference."
     ),
     "pending_imports": (

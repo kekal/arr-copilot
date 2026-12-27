@@ -6,6 +6,9 @@ import json
 from stand import MADE_UP, RUSSIAN_DARK, topic
 
 
+TOPIC = "Baran bo Odar"
+
+
 async def site_queries(stand) -> list[str]:
     return [r for r in await stand.tracker_requests() if r.startswith("/site/")]
 
@@ -168,12 +171,50 @@ async def test_wanted_is_the_section_of_sonarr(agent, stand, dark):
         }
 
 
+async def test_releases_come_as_rows_of_a_sorted_table(agent, stand, dark):
+    job_id, _, found = await agent.search(dark)
+    ids = [r["release_id"] for r in found]
+    answer = await agent.call("release_details", job_id=job_id, release_ids=ids[:12])
+    rows = {r["title"]: r["row"] for r in answer["releases"]}
+    first = next(row for title, row in rows.items() if TOPIC in title)
+    assert first["columns"]["Tracker"].startswith("[Chaos](http") and first["columns"]["Tracker"].endswith(
+        "/topic/101)"
+    )
+    assert (first["columns"]["Resolution"], first["columns"]["Format"]) == ("1080p", "H.264")
+    assert first["columns"]["Episodes"] == "1-4" and first["sound_inside"] is True
+    # The second season has its sound beside the video, so it goes below.
+    order = list(rows)
+    secrets = next(title for title in order if "Secrets of Winden" in title)
+    assert rows[secrets]["sound_inside"] is False and "_order" not in rows[secrets]
+    heights = [int((row["columns"].get("Resolution") or "0p")[:-1]) >= 1080 for row in rows.values()]
+    assert heights == sorted(heights, reverse=True)
+
+
+async def test_two_searches_give_one_table(agent, stand, dark):
+    one, _, by_sonarr = await agent.search(dark)
+    two, _, by_jackett = await agent.search(dark, source="jackett")
+    third = topic(by_jackett, "the third one")["release_id"]
+    first = topic(by_sonarr, TOPIC)["release_id"]
+    answer = await agent.call("release_details", job_id=one, release_ids=[first], more={two: [third, third]})
+    assert {(r["job_id"], r["release_id"]) for r in answer["releases"]} == {(one, first), (two, third)}
+    # The same search twice finds the same release, and it is shown once.
+    again, _, repeated = await agent.search(dark, scope="season")
+    answer = await agent.call(
+        "release_details", job_id=one, release_ids=[first], more={again: [topic(repeated, TOPIC)["release_id"]]}
+    )
+    assert len(answer["releases"]) == 1
+    await agent.fail("release_details", job_id=one, release_ids=[first], more={"nosuch": ["s1"]})
+
+
 async def test_details_survive_every_bad_page(agent, stand, dark):
     job_id, _, found = await agent.search(dark, source="jackett", queries=[RUSSIAN_DARK])
     names = ("only a magnet", "closed", "soundtrack", "redirect", "broken", "robot")
     ids = [topic(found, name)["release_id"] for name in names]
     answer = await agent.call("release_details", job_id=job_id, release_ids=ids)
-    magnet, login, music, redirect, broken, robot = answer["releases"]
+    by_id = {r["release_id"]: r for r in answer["releases"]}
+    magnet, login, music, redirect, broken, robot = (by_id[i] for i in ids)
+    # A release without video is not for the table, so it is the last one.
+    assert answer["releases"][-1] is music
     assert magnet["files"] is None and "magnet" in magnet["files_error"] and "not verified" in magnet["hint"]
     assert magnet["description"]
     assert login["description_error"] == "the page asks for a login" and len(login["files"]) == 1

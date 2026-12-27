@@ -17,12 +17,15 @@ from ..compact import human_size
 from ..errors import ServiceError
 from ..jobs import MAX_WAIT, Job
 from ..pages import describe
+from ..rows import row
 from ..services import Services, reporter
 from ..titles import base, from_guides, from_releases, known_titles, search_names, simple
 from ..torrent import Torrent, TorrentError, magnet_hash, parse_torrent
 
 PARALLEL_TRACKERS = 4
 LIBRARY_PAGE = 50
+MAX_DETAILS = 12
+NO_VIDEO = "the release has no video files"
 READ = ToolAnnotations(read_only_hint=True, destructive_hint=False, idempotent_hint=True)
 # "Name S02E05" would be split by Jackett into parameters that trackers do not understand.
 EPISODE_SUFFIX = re.compile(r"(?i)\s+(s\d{1,4}(e\d{1,4}[a-z]?)?|e\d{1,4}[a-z]?)$")
@@ -199,16 +202,17 @@ def register(mcp: MCPServer, services: Services) -> None:
     async def release_details(
         ctx: Context,
         job_id: Annotated[str, Field(description="The job from search_start")],
-        release_ids: Annotated[list[str], Field(min_length=1, max_length=6)],
+        release_ids: Annotated[list[str], Field(min_length=1, max_length=MAX_DETAILS)],
         full_text: Annotated[
             bool, Field(description="The whole text of the page instead of the lines about sound and video")
         ] = False,
+        more: Annotated[
+            dict[str, list[str]] | None,
+            Field(description='Releases of another search for the same table: {"job_id": ["release_id"]}'),
+        ] = None,
     ) -> CallToolResult:
-        return await services.run(
-            ctx,
-            "release_details",
-            lambda job: details(services, job, job_id, list(dict.fromkeys(release_ids)), full_text),
-        )
+        wanted = {job_id: release_ids, **{k: v for k, v in (more or {}).items() if k != job_id}}
+        return await services.run(ctx, "release_details", lambda job: details(services, job, wanted, full_text))
 
 
 async def overview(
@@ -589,22 +593,42 @@ def status(job: Job, offset: int, limit: int) -> dict:
     return result
 
 
-async def details(services: Services, job: Job, job_id: str, release_ids: list[str], full_text: bool) -> dict:
-    search_result = get_search(services, job_id)
-    releases = [search_result.pick(release_id) for release_id in release_ids]
+async def details(services: Services, job: Job, wanted: dict[str, list[str]], full_text: bool) -> dict:
+    picked = [
+        (job_id, get_search(services, job_id).pick(release_id))
+        for job_id, release_ids in wanted.items()
+        for release_id in dict.fromkeys(release_ids)
+    ]
+    # The same release found twice: Sonarr remembers the episodes of its own one, so that one stays.
+    unique: dict[str, tuple[str, Release]] = {}
+    for job_id, release in sorted(picked, key=lambda p: p[1].source != "sonarr"):
+        keys = [release.hash, facts.page_key(release.page) if release.page else None]
+        if not any(key in unique for key in keys if key):
+            unique |= dict.fromkeys([key for key in keys if key] or [f"{job_id} {release.id}"], (job_id, release))
+    releases = list({id(release): (job_id, release) for job_id, release in unique.values()}.values())
+    if len(releases) > MAX_DETAILS:
+        raise ServiceError("Server", f"more than {MAX_DETAILS} releases at once", "Drop those that suit less")
     job.update("reading_details", read=0, total=len(releases))
     read = 0
 
-    async def one(release: Release) -> dict:
+    async def one(job_id: str, release: Release) -> dict:
         nonlocal read
         files, description = await asyncio.gather(
             read_files(services, release), page_description(services, release.page, full_text)
         )
         read += 1
         job.update(read=read)
-        return {"release_id": release.id, "title": release.title, **files, **description}
+        answer = {**files, **description}
+        found = row({**release.fact(), "page": release.page}, answer)
+        return {"job_id": job_id, "release_id": release.id, "title": release.title, "row": found, **answer}
 
-    return {"releases": await asyncio.gather(*(one(release) for release in releases))}
+    found = await asyncio.gather(*(one(job_id, release) for job_id, release in releases))
+    # Without a video there is nothing to put into the table.
+    found.sort(key=lambda r: (r.get("files_error") == NO_VIDEO, r["row"].pop("_order")))
+    return {
+        "releases": found,
+        "hint": "The releases are already in the order of the table. Fill in Translation and Subtitles",
+    }
 
 
 async def load_torrent(services: Services, release: Release) -> Torrent | None:
@@ -650,7 +674,7 @@ async def read_files(services: Services, release: Release) -> dict:
         return {
             **summary,
             "files": None,
-            "files_error": "the release has no video files",
+            "files_error": NO_VIDEO,
             "hint": "Only tracks or subtitles without video: such a release gives no episodes by itself",
         }
     # Some trackers send no size with the search results.
