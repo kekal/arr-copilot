@@ -1,0 +1,364 @@
+"""Rules that need no services."""
+
+import asyncio
+import base64
+import hashlib
+import logging
+import os
+from datetime import UTC, datetime, timedelta
+from types import SimpleNamespace
+
+import httpx
+import pytest
+from bencode2 import bencode
+
+from media_agent import jobs as jobs_module
+from media_agent import web as web_module
+from media_agent.cards import card, ranges
+from media_agent.clients.jackett import JackettClient
+from media_agent.clients.sonarr import missing
+from media_agent.compact import RedactingFormatter, Redactor, clean, human_size, human_time
+from media_agent.config import Config, ConfigError, is_local
+from media_agent.errors import ServiceError
+from media_agent.facts import comment_pages, page_key
+from media_agent.jobs import Jobs
+from media_agent.journal import Journal
+from media_agent.pages import decode, describe
+from media_agent.tools.logs import line
+from media_agent.tools.search import EPISODE_SUFFIX, jackett_release, match_series, merge
+from media_agent.tools.settings import difference
+from media_agent.torrent import Torrent, TorrentError, magnet_hash, parse_torrent
+from media_agent.web import Page, Web
+
+# "Dark" in Russian.
+RUSSIAN_DARK = "\u0422\u044c\u043c\u0430"
+ADDRESS = os.environ.get("SERVER_ADDRESS") or "192.168.0.10"
+ENV = {
+    "MCP_TOKEN": "t", "SONARR_URL": "http://a/", "JACKETT_URL": "http://b",
+    "QBITTORRENT_URL": "http://c", "QBITTORRENT_USERNAME": "u", "QBITTORRENT_PASSWORD": "p",
+}  # fmt: skip
+
+
+def test_config():
+    config = Config.from_env(ENV)
+    assert config.sonarr_url == "http://a" and config.jackett_url_for_sonarr == "http://b"
+    assert config.allowed_hosts == ()
+    assert Config.from_env(ENV | {"ALLOWED_HOSTS": "NAS.example.com:8765, b.org,"}).allowed_hosts == (
+        "nas.example.com",
+        "b.org",
+    )
+    for host in (f"{ADDRESS}:8765", "10.0.0.2", "172.17.0.1:1", "127.0.0.1", "[::1]:8765", "[fd00::5]", "localhost:8765",
+                 "nas", "NAS.local:8765", "nas.lan"):  # fmt: skip
+        assert is_local(host), host
+    for host in ("evil.example", f"{ADDRESS}.evil.example", "8.8.8.8:8765", "", "[", "local", "evil.example:192"):
+        assert is_local(host) == (host == "local"), host
+    assert (config.sonarr_search_timeout, config.jackett_tracker_timeout) == (1800, 120)
+    for name in ENV:
+        with pytest.raises(ConfigError, match=name):
+            Config.from_env({**ENV, name: " "})
+    for bad in (
+        {"SONARR_URL": "a:1"},
+        {"SONARR_SEARCH_TIMEOUT": "x"},
+        {"JACKETT_TRACKER_TIMEOUT": "0"},
+        {"LOG_LEVEL": "x"},
+    ):
+        with pytest.raises(ConfigError):
+            Config.from_env(ENV | bad)
+
+
+def test_answers_are_short_and_without_secrets():
+    assert clean({"a": None, "b": "", "c": [], "d": 0, "e": False, "files": None, "releases": []}) == {
+        "d": 0, "e": False, "files": None, "releases": [],
+    }  # fmt: skip
+    redactor = Redactor()
+    redactor.add("secret-key", "ab", None)
+    text = redactor.dumps({"x": ["http://h/dl?jackett_apikey=1&path=2", "secret-key", "abc", "http://h/?passkey=q"]})
+    assert text == '{"x":["http://h/dl?jackett_apikey=***&path=2","***","abc","http://h/?passkey=***"]}'
+    record = logging.LogRecord("n", logging.INFO, "", 0, "key %s", ("secret-key",), None)
+    assert "secret-key" not in RedactingFormatter(redactor).format(record)
+
+
+def test_words():
+    assert [human_time(s) for s in (1, 22, 60, 300, 720)] == [
+        "1 second",
+        "22 seconds",
+        "1 minute",
+        "5 minutes",
+        "12 minutes",
+    ]
+    assert human_size(24 * 1024**3) == "24.0 GB" and human_size(0) is None
+
+
+def info(**extra):
+    return {b"files": [{b"length": 5, b"path": [b"a", "\u0441\u0435\u0440\u0438\u044f.mkv".encode("cp1251")]}, {b"length": 1, b"path": [b"a.srt"]}],
+            b"name": b"n", b"piece length": 1, b"pieces": b"", **extra}  # fmt: skip
+
+
+def test_studios_are_read_from_the_folders_of_separate_tracks():
+    names = [
+        "01.mkv",
+        "RUS Sound [Studio]/01.mka",
+        "RUS Sound [Studio]/02.mka",
+        "RUS Sound [Studio]/signs/01.ass",
+        "02.ass",
+    ]
+    summary = Torrent("n", tuple((name, 1) for name in names), "h").summary()
+    assert summary["other_files"] == {"audio": 2, "subtitles": 2}
+    assert summary["separate_tracks"] == [
+        {"folder": "RUS Sound [Studio]", "kind": "audio", "files": 2, "example": "01.mka"},
+        {"folder": ".", "kind": "subtitles", "files": 1, "example": "02.ass"},
+        {"folder": "RUS Sound [Studio]/signs", "kind": "subtitles", "files": 1, "example": "01.ass"},
+    ]
+
+
+def test_ranges():
+    assert ranges([5, 1, 2, 3, 9, 8]) == "1-3, 5, 8-9" and ranges([7]) == "7" and ranges([]) == ""
+
+
+def test_card_of_a_series():
+    def episode(season, number, date, file=False):
+        return {
+            "seasonNumber": season, "episodeNumber": number, "airDate": date, "airDateUtc": f"{date}T10:00:00Z",
+            "hasFile": file, "monitored": True, "seriesId": 1,
+        }  # fmt: skip
+
+    now = datetime(2026, 12, 20, 10, 10, tzinfo=UTC)
+    series = {"id": 1, "title": "Series", "year": 2026, "runtime": 24}
+    episodes = [
+        episode(0, 1, "2026-12-01"), episode(1, 1, "2026-11-01", True), episode(1, 2, "2026-11-08"),
+        episode(1, 3, "2026-11-15", True), episode(1, 4, "2026-12-13"), episode(1, 5, "2026-12-20"),
+    ]  # fmt: skip
+    wanted = [episodes[4], episodes[0], {**episodes[2], "seriesId": 2}]
+    # The fifth episode is on the air at this moment, so it has not come out yet.
+    assert card(series, episodes, wanted, now) == {
+        "Series": "Series (2026)", "Have": "S1E3, 15.11.2026", "Aired": "S1E4, 13.12.2026",
+        "Missing": "S0: 1; S1: 4",
+    }  # fmt: skip
+    assert card(series, episodes, wanted, now + timedelta(minutes=30))["Aired"] == "S1E5, 20.12.2026"
+    # Gaps that Sonarr does not want are not mentioned.
+    plain = card({**series, "title": "Series (2026)"}, episodes, [], now)
+    assert plain["Series"] == "Series (2026)" and plain["Missing"] == "nothing"
+    undated = {"seasonNumber": 2, "episodeNumber": 9, "hasFile": True}
+    strange = card(series, [episode(1, 1, "2026-11-01"), undated], [], now)
+    assert strange["Have"] == strange["Aired"] == "S2E9, date unknown"
+    future = card(series, [episode(1, 1, "2027-01-01")], [], now)
+    assert (future["Have"], future["Aired"]) == ("nothing", "nothing")
+
+
+def test_log_lines_hide_the_keys_of_trackers():
+    message = (
+        "GET http://t/announce/0123456789abcdef0123456789abcdef?x=1\n Cookie: bb_session=1; uid=2\n"
+        'password=qwerty&a=1 "token": "abc", hash 2fbef47540ed6c6ff6623479c7fa78bd66a668f5'
+    )
+    text = line({"time": datetime(2026, 1, 1, tzinfo=UTC), "level": "Warn", "from": "X", "message": message})
+    assert text.startswith("2026-01-01 00:00:00 WARN X: GET http://t/announce/***?x=1 Cookie: ***")
+    for secret in ("0123456789abcdef", "bb_session", "qwerty", "abc,"):
+        assert secret not in text
+    parts = line({"time": datetime(2026, 1, 1, tzinfo=UTC), "level": "Info", "from": "", "message": "hash " + "a" * 40})
+    assert parts == "2026-01-01 00:00:00 INFO hash " + "a" * 40
+
+
+def test_journal_keeps_the_error_without_keys():
+    redactor = Redactor()
+    redactor.add("secret-key")
+    journal = Journal(redactor)
+    logger = logging.getLogger("media_agent.x")
+    logger.setLevel(logging.DEBUG)
+    logger.addHandler(journal)
+    logger.debug("not kept")
+    try:
+        raise ValueError("secret-key is wrong")
+    except ValueError:
+        logger.exception("Failed with %s", "secret-key")
+    logger.removeHandler(journal)
+    [record] = journal.records
+    assert (record["level"], record["from"]) == ("ERROR", "x") and "secret-key" not in record["message"]
+    assert record["message"].startswith("Failed with ***") and "ValueError: *** is wrong" in record["message"]
+
+
+def test_torrent():
+    data = bencode({b"announce": b"x", b"info": info()})
+    torrent = parse_torrent(data)
+    assert torrent.hash == hashlib.sha1(bencode(info())).hexdigest()
+    assert torrent.summary()["files"] == [{"name": "a/\u0441\u0435\u0440\u0438\u044f.mkv", "size_bytes": 5}]
+    single = parse_torrent(bencode({b"info": {b"length": 3, b"name": b"x.avi", b"pieces": b"", b"piece length": 1}}))
+    assert single.files == (("x.avi", 3),)
+    tree = {b"d": {b"x.mkv": {b"": {b"length": 7}}}}
+    second = parse_torrent(bencode({b"info": {b"file tree": tree, b"meta version": 2, b"name": b"d"}}))
+    assert second.hash is None and second.files == (("d/x.mkv", 7),)
+    for bad in (b"<html>", b"", b"de", b"i1e", bencode({b"info": {}}), b"d" * 100_000):
+        with pytest.raises(TorrentError):
+            parse_torrent(bad)
+
+
+def test_magnet():
+    value = "aabbccddeeff00112233445566778899aabbccdd"
+    short = base64.b32encode(bytes.fromhex(value)).decode()
+    assert (
+        magnet_hash(f"magnet:?xt=urn:btih:{value.upper()}&dn=x") == magnet_hash(f"magnet:?xt=urn:btih:{short}") == value
+    )
+    assert magnet_hash("magnet:?xt=urn:btmh:1220aa") is None
+
+
+def test_pages():
+    # "Translation: dubbing" in Russian.
+    dubbing = "\u0434\u0443\u0431\u043b\u044f\u0436"
+    russian = f"<p>\u041f\u0435\u0440\u0435\u0432\u043e\u0434: {dubbing}</p>"
+    assert dubbing in decode(Page(200, russian.encode("cp1251"), "text/html"))
+    assert dubbing in decode(Page(200, russian.encode("koi8-r"), "text/html; charset=koi8-r"))
+    assert dubbing in decode(Page(200, b'<meta charset="windows-1251">' + russian.encode("cp1251"), "text/html"))
+    assert dubbing in decode(Page(200, russian.encode(), "text/html; charset=nosuch"))
+    html = (
+        "<table><tr><td>\u041e\u0437\u0432\u0443\u0447\u043a\u0430:</td><td>Studio</td></tr></table><script>video</script>"
+        + "<p>Audio: AC3 x</p>" * 400
+    )
+    text = describe(Page(200, html.encode(), ""), False)
+    assert text.splitlines() == ["\u041e\u0437\u0432\u0443\u0447\u043a\u0430: Studio", "Audio: AC3 x"]
+    many = "".join(f"<p>Audio {n}: AC3</p>" for n in range(1000)).encode()
+    assert len(describe(Page(200, many, ""), False)) <= 1500 and len(describe(Page(200, many, ""), True)) <= 6000
+
+
+async def test_web_limits(monkeypatch):
+    def handler(request):
+        match request.url.path:
+            case "/inside":
+                return httpx.Response(302, headers={"location": "http://192.168.1.1/admin"})
+            case "/jackett":
+                return httpx.Response(302, headers={"location": "http://10.0.0.5:9117/dl/1"})
+            case "/magnet":
+                return httpx.Response(302, headers={"location": "magnet:?xt=urn:btih:1"})
+            case "/loop":
+                return httpx.Response(302, headers={"location": "/loop"})
+            case "/file":
+                return httpx.Response(302, headers={"location": "file:///etc/passwd"})
+            case "/big":
+                return httpx.Response(200, content=b"x" * (web_module.MAX_BYTES + 1))
+        return httpx.Response(200, content=b"ok")
+
+    async def internal(host):
+        return not host.endswith(".example")
+
+    monkeypatch.setattr(web_module, "is_internal", internal)
+    web = Web("http://10.0.0.5:9117", ("http://10.0.0.5:8989",))
+    web._client = httpx.AsyncClient(transport=httpx.MockTransport(handler))
+    assert (await web.fetch("http://t.example/x", 5)).content == b"ok"
+    assert (await web.fetch("http://t.example/jackett", 5)).content == b"ok"
+    assert (await web.fetch("http://10.0.0.5:8989/x", 5)).content == b"ok"
+    assert await web.fetch("http://t.example/magnet", 5) == "magnet:?xt=urn:btih:1"
+    for path in ("inside", "loop", "file", "big"):
+        with pytest.raises(ServiceError):
+            await web.fetch(f"http://t.example/{path}", 5)
+    with pytest.raises(ServiceError):
+        await web.fetch("http://192.168.1.1/x", 5)
+
+
+async def test_internal_addresses():
+    assert await web_module.is_internal("127.0.0.1") and await web_module.is_internal("169.254.169.254")
+    assert await web_module.is_internal("::1") and not await web_module.is_internal("8.8.8.8")
+
+
+def test_jackett_link_from_sonarr():
+    client = JackettClient("http://172.17.0.1:9117/base", "k", Redactor())
+    assert client.local_link("http://jackett:9117/dl/x/?jackett_apikey=k&path=p") == (
+        "http://172.17.0.1:9117/base/dl/x/?jackett_apikey=k&path=p"
+    )
+    assert client.local_link("http://other/dl/1.torrent") == "http://other/dl/1.torrent"
+
+
+async def test_jobs():
+    jobs = Jobs()
+    gate = asyncio.Event()
+
+    async def work(job):
+        await gate.wait()
+        return 1
+
+    job, created = jobs.start("search", work, "key")
+    assert created and jobs.start("search", work, "key") == (job, False)
+    reports = []
+
+    async def report(elapsed, message):
+        reports.append(message)
+
+    asyncio.get_running_loop().call_later(
+        0.05, lambda: job.update("jackett_search", trackers_done=4, trackers_total=7, found=34)
+    )
+    await jobs.wait(job, 0.2, report)
+    assert list(dict.fromkeys(reports)) == ["4 of 7 trackers answered, found 34"] and job.finished is None
+    gate.set()
+    await jobs.wait(job, 5)
+    assert job.result == 1 and job.state == "done"
+
+    async def crash(job):
+        raise RuntimeError("secret detail")
+
+    failed, _ = jobs.start("x", crash)
+    await jobs.wait(failed, 5)
+    assert failed.state == "failed" and "secret" not in failed.message()
+
+    others = [jobs.start("x", work)[0] for _ in range(jobs_module.MAX_FINISHED + 5)]
+    await asyncio.gather(*(jobs.wait(j, 5) for j in others))
+    assert jobs.get(others[-1].id) is others[-1]
+    with pytest.raises(ServiceError, match="The job is not found"):
+        jobs.get(job.id)
+    others[-1].finished -= jobs_module.MAX_AGE + 1
+    with pytest.raises(ServiceError):
+        jobs.get(others[-1].id)
+
+
+def test_repeats_are_only_the_same_hash_or_page():
+    def release(title, page, info_hash=None):
+        return jackett_release({"Title": title, "Details": page, "InfoHash": info_hash})
+
+    unique = {}
+    for item in (
+        release("A", "http://t/1"), release("A", "http://t/2"), release("B", "https://www.t/1/"),
+        release("C", "http://t/3", "AA"), release("D", "http://u/9", "aa"), release("E", None), release("E", None),
+    ):  # fmt: skip
+        merge(unique, item)
+    assert sorted(r.title for r in {id(r): r for r in unique.values()}.values()) == ["A", "A", "C", "E", "E"]
+    assert page_key("http://t/v.php?b=2&a=1#c") == page_key("https://www.t/v.php?a=1&b=2")
+
+
+def test_names():
+    library = [
+        {"title": "Dark", "alternateTitles": [{"title": RUSSIAN_DARK}]},
+        {"title": "Dark Matter"},
+        {"title": "\u0427\u0451\u0440\u043d\u043e\u0435 \u0437\u0435\u0440\u043a\u0430\u043b\u043e"},
+    ]
+    assert [s["title"] for s in match_series(library, RUSSIAN_DARK.lower())] == ["Dark"]
+    assert [s["title"] for s in match_series(library, "Dark")] == ["Dark"]
+    assert [s["title"] for s in match_series(library, "matter")] == ["Dark Matter"]
+    assert (
+        match_series(library, "\u0427\u0435\u0440\u043d\u043e\u0435  \u0417\u0435\u0440\u043a\u0430\u043b\u043e")
+        and not match_series(library, "ark")
+        and not match_series(library, "!")
+    )
+    assert [EPISODE_SUFFIX.sub("", n) for n in (f"{RUSSIAN_DARK} S02E05", "Dark s02", "Dark E5", "Area 51")] == [
+        RUSSIAN_DARK, "Dark", "Dark", "Area 51",
+    ]  # fmt: skip
+
+
+def test_settings_helpers():
+    assert difference({"a": 1, "f": {"x": 1, "y": 2}}, {"a": 1, "f": {"x": 3, "y": 2}}) == [
+        {"field": "f.x", "old": 1, "new": 3}
+    ]
+    assert missing({"a": 1, "b": [{"c": 2, "d": None}]}, {"a": 1, "b": [{}]}) == ["b.c"]
+    assert missing({"a": [1]}, {"a": [1]}) == []
+
+
+async def test_comments_stop_when_qbittorrent_is_down():
+    asked = []
+
+    class Fake:
+        async def comment(self, download_id):
+            asked.append(download_id)
+            if download_id == "gone":
+                raise ServiceError("qBittorrent", "x", status=404)
+            if download_id == "down":
+                raise ServiceError("qBittorrent", "x")
+            return "see http://t/1 here"
+
+    services = SimpleNamespace(qbittorrent=Fake())
+    assert await comment_pages(services, ["gone", "a", "down", "b"]) == {"a": "http://t/1"}
+    assert asked == ["gone", "a", "down"]

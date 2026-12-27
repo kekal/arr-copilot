@@ -1,0 +1,5 @@
+*
+!src
+!patches
+!requirements.lock
+**/__pycache__

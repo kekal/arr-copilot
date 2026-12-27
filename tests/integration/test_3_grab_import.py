@@ -1,0 +1,252 @@
+"""Downloads and imports that must not go wrong quietly."""
+
+from pathlib import Path
+
+import pytest
+
+from stand import RUSSIAN_DARK, episode_ids, grab, topic
+
+
+async def test_expired_result_is_searched_again(agent, stand, dark):
+    """A restart clears the memory of Sonarr just like the 30 minutes do."""
+    job_id, _, found = await agent.search(dark, season=3)
+    overview = await agent.call("series_overview", series_id=dark, season=3)
+    first, second = (e["episode_id"] for e in overview["episodes"][:2])
+    keep, stale = (topic(found, name)["release_id"] for name in ("KEEP", "STALE"))
+    await stand.restart("sonarr")
+    before = set(await stand.torrents())
+
+    answer = await agent.call("grab_release", job_id=job_id, release_id=keep, episode_ids=[second])
+    done = await agent.finish(answer)
+    assert done["result"]["status"] == "sent"
+    assert len(set(await stand.torrents()) - before) == 1
+
+    # This search belongs to the memory of the server; Sonarr forgets everything once more.
+    await stand.restart("sonarr")
+    before = set(await stand.torrents())
+    await stand.tracker(titles={"105": "Dark S03E01 2160p WEB-DL x265-STALE"})
+    answer = await agent.call("grab_release", job_id=job_id, release_id=stale, episode_ids=[first])
+    failed = await agent.finish(answer, failed=True)
+    assert "has changed" in failed["error"] and "2160p" in failed["changes"][0]
+
+    await stand.restart("sonarr")
+    await stand.tracker(gone=[105])
+    answer = await agent.call("grab_release", job_id=job_id, release_id=stale, episode_ids=[first])
+    assert "has disappeared" in (await agent.finish(answer, failed=True))["error"]
+    assert set(await stand.torrents()) == before
+
+
+async def test_wrong_parameters_download_nothing(agent, stand, dark, bebop):
+    job_id, _, found = await agent.search(dark)
+    release_id = topic(found, "Secrets of Winden")["release_id"]
+    foreign = (await agent.call("series_overview", series_id=bebop, season=1))["episodes"][0]["episode_id"]
+    before = set(await stand.torrents())
+    base = {"job_id": job_id, "release_id": release_id}
+    assert "episode_ids" in (await agent.fail("grab_release", **base))["error"]
+    assert "do not belong" in (await agent.fail("grab_release", **base, episode_ids=[foreign]))["error"]
+    own = (await agent.call("series_overview", series_id=dark, season=2))["episodes"][0]["episode_id"]
+    assert "WEBDL-1080p" in (await agent.fail("grab_release", **base, episode_ids=[own], quality="4K"))["options"]
+    await agent.fail("grab_release", **base, episode_ids=[own], languages=["Russisch"])
+
+    job_id, _, found = await agent.search(dark, source="jackett", queries=[RUSSIAN_DARK])
+    for name, reason in (("version two", "version 2"), ("broken", "code 404")):
+        failed = await agent.fail("grab_release", job_id=job_id, release_id=topic(found, name)["release_id"])
+        assert reason in failed["error"]
+    assert set(await stand.torrents()) == before
+
+
+async def test_magnet(agent, stand, dark):
+    job_id, _, found = await agent.search(dark, source="jackett", queries=[RUSSIAN_DARK])
+    grabbed = await agent.call("grab_release", job_id=job_id, release_id=topic(found, "magnet")["release_id"])
+    assert grabbed["status"] == "added"
+    assert (await stand.torrents())[grabbed["hash"]]["category"] == grabbed["category"]
+    active = await agent.call("downloads")
+    assert [d["hash"] for d in active["downloads"]] == [grabbed["hash"]]
+    # The list of files of a magnet link is not known yet, and that is not an empty release.
+    alone = await agent.call("downloads", hash=grabbed["hash"])
+    assert alone["hash"] == grabbed["hash"] and alone["files"] is None
+    await agent.fail("downloads", hash="a" * 40)
+    # Nothing waits for an import, but that does not mean that everything is imported.
+    await stand.refresh_queue()
+    pending = await agent.call("pending_imports")
+    assert pending["not_ready"] == 1 and "importing: 1" in pending["hint"]
+
+
+async def test_category_from_the_settings_of_the_server(impatient, stand, dark):
+    job_id, _, found = await impatient.search(dark, source="jackett", queries=[RUSSIAN_DARK])
+    release_id = topic(found, "soundtrack")["release_id"]
+    grabbed = await impatient.finish_or(await impatient.call("grab_release", job_id=job_id, release_id=release_id))
+    assert (await stand.torrents())[grabbed["hash"]]["category"] == "other-category"
+
+
+async def test_unrecognised_title_and_replacement(agent, stand, dark):
+    """The second season under another name; then a file of another size meets an existing one."""
+    download_id, episodes = await grab(stand, agent, dark, "Secrets of Winden", 2, range(1, 9))
+    # Sonarr cannot read the title, but the series and the season were named at the grab.
+    one = await agent.call("pending_imports", download_id=download_id)
+    assert (one["series"]["series_id"], one["series"]["season"]) == (dark, 2) and len(one["episodes"]) == 8
+    paths = sorted(f["path"] for f in one["to_import"])
+    assert len(paths) == 8 and not one.get("size_matches")
+    assert [(t["kind"], t["example"]) for t in one["separate_tracks"]] == [
+        ("audio", "rus.ac3"),
+        ("subtitles", "rus.srt"),
+    ]
+    alone = await agent.call("downloads", hash=download_id)
+    assert len(alone["files"]) == 8 and alone["separate_tracks"] == one["separate_tracks"]
+    first = (await agent.call("series_overview", series_id=dark, season=1))["episodes"][0]["episode_id"]
+    base = {"download_id": download_id, "series_id": dark}
+
+    async def size():
+        files = await stand.sonarr("GET", "/episodefile", params={"seriesId": dark})
+        episode = await stand.sonarr("GET", f"/episode/{first}")
+        return next(f["size"] for f in files if f["id"] == episode["episodeFileId"])
+
+    old = await size()
+    replacement = [{"path": paths[0], "episode_ids": [first]}]
+    # A file nobody has decided about stops the import.
+    open_question = await agent.fail("import_files", **base, items=[{"path": paths[1], "episode_ids": [episodes[1]]}])
+    assert open_question["undecided"] == [paths[0], *paths[2:]]
+    base["skip_paths"] = paths
+    refused = await agent.fail("import_files", **base, items=replacement)
+    assert refused["conflicts"][0]["library"][0]["size_bytes"] == old and await size() == old
+    # One bad file stops the whole command: nothing is imported by halves.
+    await agent.fail("import_files", **base, items=[*replacement, {"path": paths[1], "episode_ids": [episodes[1]]}])
+    assert (await agent.call("series_overview", series_id=dark, season=2)).get("files") in (None, [])
+
+    replaced = await agent.finish_or(
+        await agent.call("import_files", **base, items=replacement, allow_replace=True, remove_from_queue=False)
+    )
+    assert len(replaced["imported"]) == 1 and await size() != old
+
+    for items, reason in (
+        ([{"path": "/etc/passwd", "episode_ids": [first]}], "no such files"),
+        (
+            [{"path": paths[1], "episode_ids": [episodes[1]]}, {"path": paths[2], "episode_ids": [episodes[1]]}],
+            "twice",
+        ),
+        ([{"path": paths[1], "episode_ids": [999999]}], "do not belong"),
+    ):
+        assert reason in (await agent.fail("import_files", **base, items=items))["error"]
+
+    rest = [{"path": p, "episode_ids": [e]} for p, e in zip(paths, episodes, strict=True)]
+    result = await agent.finish_or(await agent.call("import_files", **base, items=rest[:5], remove_from_queue=False))
+    assert len(result["imported"]) == 5 and "queue" not in result
+    same = await agent.call("import_files", **base, items=rest[:1], remove_from_queue=False)
+    assert same["already_in_library"] == [paths[0]] and not same.get("imported")
+    result = await agent.finish_or(await agent.call("import_files", **base, items=rest[5:]))
+    assert len(result["imported"]) == 3
+    await stand.refresh_queue()
+    assert download_id not in {r.get("downloadId") for r in await stand.queue()}
+
+
+async def test_partial_import_is_reported(agent, stand, bebop):
+    """Without renaming Sonarr gives all files of a pack one name, keeps the first and still reports success."""
+    download_id, _ = await grab(stand, agent, bebop, "FINALE", 1, [14])
+    episodes = await episode_ids(agent, bebop, 1, range(14, 17))
+    one = await agent.call("pending_imports", download_id=download_id, series_id=bebop, season=1)
+    paths = sorted(f["path"] for f in one["to_import"])
+    items = [{"path": p, "episode_ids": [e]} for p, e in zip(paths, episodes, strict=True)]
+    await stand.rename_episodes(False)
+    try:
+        partial = await agent.finish_or(
+            await agent.call("import_files", download_id=download_id, series_id=bebop, items=items)
+        )
+    finally:
+        await stand.rename_episodes(True)
+    assert len(partial["imported"]) == 1 and partial["not_imported"] == paths[1:]
+    assert "renaming" in partial["hint"]
+    # Sonarr considers the download finished and has dropped the record by itself.
+    await stand.refresh_queue()
+    assert download_id not in {r.get("downloadId") for r in await stand.queue()}
+
+    # Old events of the same download do not pass for new ones.
+    await stand.rename_episodes(False)
+    try:
+        repeat = {
+            "skip_paths": paths,
+            "download_id": download_id,
+            "series_id": bebop,
+            "allow_replace": True,
+            "remove_from_queue": False,
+        }
+        again = await agent.finish_or(await agent.call("import_files", **repeat, items=items[1:]))
+    finally:
+        await stand.rename_episodes(True)
+    assert again["not_imported"] == paths[1:] and "imported" not in again
+    retry = await agent.finish_or(await agent.call("import_files", **repeat, items=items[1:]))
+    assert [i["path"] for i in retry["imported"]] == paths[1:]
+
+
+async def test_long_queue_is_read_whole(agent, stand, bebop):
+    """Sonarr gives ten records by default and writes one per episode."""
+    download_id, _ = await grab(stand, agent, bebop, "whole", 1, range(1, 27))
+    assert len([r for r in await stand.queue() if r["downloadId"] == download_id]) == 26
+    waiting = next(d for d in (await agent.call("pending_imports"))["downloads"] if d["download_id"] == download_id)
+    assert waiting["sonarr_guess"]["episodes"] == list(range(1, 27))
+    one = await agent.call("pending_imports", download_id=download_id)
+    assert len(one["to_import"]) == 26 and one["history"][0]["episodes"] == [
+        {"season": 1, "episodes": list(range(1, 27))}
+    ]
+
+
+async def test_pack_leaves_the_queue_in_one_call(agent, stand, dark):
+    """Sonarr takes the folder name for the whole season, so there are eight records for three files."""
+    download_id, _ = await grab(stand, agent, dark, "PACK", 2, range(1, 4))
+    assert len([r for r in await stand.queue() if r["downloadId"] == download_id]) == 8
+    waiting = next(d for d in (await agent.call("pending_imports"))["downloads"] if d["download_id"] == download_id)
+    assert waiting["sonarr_guess"]["episodes"] == list(range(1, 9)) and waiting["reasons"]
+    removed = await agent.call("remove_from_queue", download_ids=[download_id.lower()])
+    assert removed["queue"] == {download_id: "the record was removed"}
+    assert download_id not in {r.get("downloadId") for r in await stand.queue()}
+    torrent = (await stand.torrents())[download_id.lower()]
+    assert torrent["progress"] == 1 and torrent["state"] in ("stalledUP", "uploading")
+    again = await agent.call("remove_from_queue", download_ids=[download_id])
+    assert again["queue"] == {download_id: "no record in the queue"}
+    await stand.restart("sonarr")
+    await stand.refresh_queue()
+    assert download_id not in {r.get("downloadId") for r in await stand.queue()}
+
+
+@pytest.mark.parametrize("enabled", [False, True])
+async def test_separate_tracks_follow_the_video(agent, stand, dark, enabled):
+    """Sonarr alone leaves the sound in the inner folder, because it cannot read the name of the release."""
+    settings = await stand.sonarr("GET", "/config/mediamanagement")
+    wanted = {**settings, "importExtraFiles": enabled, "extraFileExtensions": "srt,ass,mka"}
+    await stand.sonarr("PUT", "/config/mediamanagement", json=wanted)
+    job_id, _, found = await agent.search(dark, source="jackett", queries=["Apart"])
+    release_id = topic(found, "Apart")["release_id"]
+    grabbed = await agent.call("grab_release", job_id=job_id, release_id=release_id)
+    if not enabled:
+        await stand.waiting(grabbed["hash"])
+    one = await agent.call("pending_imports", download_id=grabbed["hash"], series_id=dark, season=1)
+    assert one["separate_tracks"][0]["folder"].endswith("RUS Sound [Studio E]")
+    result = await agent.finish_or(
+        await agent.call(
+            "import_files", download_id=grabbed["hash"], series_id=dark, allow_replace=True,
+            items=[
+                {"path": f["path"], "episode_ids": [e]}
+                for f, e in zip(one["to_import"], await episode_ids(agent, dark, 1, (9, 10)), strict=True)
+            ],
+        )
+    )  # fmt: skip
+    assert len(result["imported"]) == 2
+    tracks = result["separate_tracks"]
+    files = await stand.sonarr("GET", "/episodefile", params={"seriesId": dark})
+    videos = [Path(f["path"]) for f in files if f["size"] in {i["size_bytes"] for i in one["to_import"]}]
+    beside = sorted(p.suffix for v in videos for p in v.parent.iterdir() if p.stem == v.stem and p != v)
+    if enabled:
+        assert len(tracks["for_library"]) == 4 and tracks["left_in_download"] == 1
+        assert beside == [".ass", ".ass", ".mka", ".mka"]
+    else:
+        assert "for_library" not in tracks and tracks["left_in_download"] == 5 and "is off" in tracks["hint"]
+        assert beside == []
+    # The release is still complete and goes on being seeded.
+    assert (await stand.torrents())[grabbed["hash"]]["progress"] == 1
+    assert len(list(Path(one["to_import"][0]["path"]).parent.rglob("*.mka"))) == 3
+    await stand.sonarr("PUT", "/config/mediamanagement", json=settings)
+
+
+async def test_unknown_download(agent, stand, dark):
+    answer = await agent.call("pending_imports", download_id="A" * 40)
+    assert "does not track" in answer["problem"]
+    await agent.fail("import_files", download_id="A" * 40, series_id=dark, items=[{"path": "/x", "episode_ids": [1]}])

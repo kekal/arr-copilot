@@ -1,0 +1,93 @@
+# Test stand: real Sonarr, Jackett and qBittorrent of the same versions as at home, plus an invented tracker.
+# Services reach each other through 172.17.0.1 and published ports, as on the real server.
+name: media-agent-stand
+
+services:
+  tracker:
+    build: {context: .., target: test}
+    image: media-agent-test
+    user: root
+    command: python /tracker/server.py
+    environment: {BASE_URL: "http://172.17.0.1:18000"}
+    volumes:
+      - ./tracker:/tracker:ro
+      - data:/data
+    ports: ["18000:8000"]
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/')"]
+      interval: 2s
+      retries: 30
+
+  sonarr:
+    image: linuxserver/sonarr:4.0.15.2941-ls292
+    depends_on: {tracker: {condition: service_healthy}}
+    environment:
+      PUID: 1000
+      PGID: 1000
+      # As at home: a login exists, but the local network does not need it.
+      SONARR__AUTH__METHOD: Forms
+      SONARR__AUTH__REQUIRED: DisabledForLocalAddresses
+      SONARR__LOG__LEVEL: debug
+    volumes: [data:/data]
+    ports: ["18989:8989"]
+
+  jackett:
+    image: linuxserver/jackett:v0.24.2586-ls28
+    environment: {PUID: 1000, PGID: 1000, AUTO_UPDATE: "false"}
+    volumes: ["./jackett:/etc/xdg/cardigan/definitions:ro"]
+    ports: ["19117:9117"]
+
+  qbittorrent:
+    image: linuxserver/qbittorrent:14.2.5.99202004250119-7015-2c65b79ubuntu18.04.1-ls93
+    depends_on: {tracker: {condition: service_healthy}}
+    environment: {PUID: 1000, PGID: 1000, WEBUI_PORT: 18080}
+    volumes: [data:/data]
+    # qBittorrent answers 401 when the port in Host is not its own, so both sides are the same.
+    ports: ["18080:18080"]
+
+  media-agent:
+    extends: {file: ../compose.yaml, service: media-agent}
+    container_name: media-agent-stand
+    ports: !override ["18765:8765"]
+    environment: &agent
+      MCP_TOKEN: stand-token-0123456789
+      ALLOWED_HOSTS: ""
+      SONARR_URL: http://172.17.0.1:18989
+      SONARR_API_KEY: ""
+      JACKETT_URL: http://172.17.0.1:19117
+      JACKETT_API_KEY: ""
+      JACKETT_URL_FOR_SONARR: ""
+      QBITTORRENT_URL: http://172.17.0.1:18080
+      QBITTORRENT_USERNAME: admin
+      QBITTORRENT_PASSWORD: adminadmin
+      LOG_LEVEL: DEBUG
+
+  # The same server with short timeouts and a category of its own.
+  impatient:
+    image: media-agent
+    environment:
+      <<: *agent
+      SONARR_SEARCH_TIMEOUT: 4
+      JACKETT_TRACKER_TIMEOUT: 4
+      COMMAND_WAIT: 2
+      SONARR_CATEGORY: other-category
+    ports: ["18766:8765"]
+
+  tests:
+    image: media-agent-test
+    profiles: [tests]
+    environment:
+      <<: *agent
+      TRACKER_URL: http://172.17.0.1:18000
+      SERVER_ADDRESS: ${SERVER_ADDRESS:-192.168.0.10}
+      AGENT_URL: http://172.17.0.1:18765
+      IMPATIENT_URL: http://172.17.0.1:18766
+    volumes:
+      - ..:/work:ro
+      - data:/data
+      # Only to restart Sonarr and the server in the tests, and to read the log.
+      - /var/run/docker.sock:/var/run/docker.sock
+    command: pytest -p no:cacheprovider
+
+volumes:
+  data:

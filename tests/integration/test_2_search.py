@@ -1,0 +1,187 @@
+"""Search, fallbacks to Jackett and reading of releases."""
+
+import asyncio
+import json
+
+from stand import RUSSIAN_DARK, topic
+
+
+async def site_queries(stand) -> list[str]:
+    return [r for r in await stand.tracker_requests() if r.startswith("/site/")]
+
+
+async def test_found_in_sonarr_does_not_start_jackett(agent, stand, dark):
+    _, done, releases = await agent.search(dark)
+    assert {r["source"] for r in releases} == {"sonarr"} and "rejections" in releases[0]
+    assert await site_queries(stand) == []
+
+
+async def test_empty_sonarr_starts_jackett(agent, stand, dark):
+    await stand.tracker(torznab="empty")
+    _, done, releases = await agent.search(dark, queries=[f"{RUSSIAN_DARK} S02E05", "Dark"])
+    assert {r["source"] for r in releases} == {"jackett"} and len(releases) == 9
+    assert done["hint"].startswith("Sonarr found nothing")
+    # The other tracker does not answer; it does not stop the search.
+    assert len(done["warnings"]) == 1 and done["warnings"][0].startswith("Tracker B: ")
+    # The suffix would reach trackers as parameters they do not understand.
+    assert all("S02E05" not in q and "season" not in q for q in await site_queries(stand))
+    # TV first and newest first, the rest at the end.
+    assert releases[-1]["category"] == "Audio"
+    assert [r["date"] for r in releases[:-1]] == sorted((r["date"] for r in releases[:-1]), reverse=True)
+
+
+async def test_only_sonarr_does_not_start_jackett(agent, stand, dark):
+    await stand.tracker(torznab="empty")
+    _, done, releases = await agent.search(dark, source="sonarr")
+    assert releases == [] and "source=jackett" in done["hint"]
+    assert await site_queries(stand) == []
+
+
+async def test_sonarr_failure_starts_jackett(impatient, stand, dark):
+    """Sonarr does not answer within the limit."""
+    await stand.tracker(torznab="slow", slow_seconds=8, slow_pages=1)
+    _, done, releases = await impatient.search(dark, queries=[RUSSIAN_DARK])
+    assert {r["source"] for r in releases} == {"jackett"}
+    assert "Sonarr: did not answer in time" in done["warnings"]
+    started = await impatient.call("search_start", series_id=dark, season=1, source="sonarr")
+    failed = await impatient.finish(started, failed=True)
+    assert failed["service"] == "Sonarr" and failed["next_step"]
+
+
+async def test_slow_tracker_is_dropped(impatient, stand, dark):
+    await stand.tracker(site="slow", slow_seconds=6)
+    started = await impatient.call(
+        "search_start", series_id=dark, season=1, source="jackett", queries=["dark 77"], trackers=["standtracker"]
+    )
+    failed = await impatient.finish(started, failed=True)
+    assert "did not answer in 4 s" in failed["error"]
+
+
+async def test_choice_of_trackers(agent, stand, dark):
+    _, done, _ = await agent.search(dark, source="jackett", trackers=["standtracker", "nosuch"])
+    assert done["warnings"] == ["Trackers not set up in Jackett: nosuch"]
+
+
+async def test_the_same_search_is_not_started_twice(agent, stand, dark):
+    await stand.tracker(torznab="slow", slow_seconds=5, slow_pages=1)
+    first, second = await asyncio.gather(*(agent.call("search_start", series_id=dark, season=2) for _ in range(2)))
+    other = await agent.call("search_start", series_id=dark, season=3)
+    assert first["job_id"] == second["job_id"] != other["job_id"]
+    waiting = await agent.call("job_status", job_id=first["job_id"])
+    assert waiting["state"] == "running"
+    await agent.finish(first)
+    await agent.finish(other)
+
+
+async def test_scopes(agent, stand, dark):
+    for options, expected in (
+        ({}, "ep=1"),
+        ({"scope": "episode", "episode": 5}, "ep=5"),
+        ({"scope": "season"}, "season=2"),
+    ):
+        await stand.tracker()
+        await agent.search(dark, season=2, source="sonarr", **options)
+        asked = [r for r in await stand.tracker_requests() if "t=tvsearch" in r]
+        assert asked and all("season=2" in r for r in asked) and any(expected in r for r in asked), asked
+        assert ("ep=" in "".join(asked)) == ("scope" not in options or options["scope"] == "episode")
+    await agent.fail("search_start", series_id=dark, season=1, scope="episode")
+
+
+async def test_pages_of_the_result(agent, stand, dark):
+    job_id, done, releases = await agent.search(dark)
+    part = (await agent.call("job_status", job_id=job_id, offset=2, limit=2))["result"]
+    assert part["releases"] == releases[2:4] and part["next_offset"] == 4 and part["total"] == len(releases)
+
+
+async def test_errors_of_a_search(agent, stand, dark):
+    lost = await agent.fail("job_status", job_id="nosuch")
+    assert lost["error"] == "The job is not found, start the search again"
+    started = await agent.call("search_start", series_id=9999, season=1)
+    assert "in the library" in (await agent.finish(started, failed=True))["error"]
+    job_id, _, _ = await agent.search(dark)
+    await agent.fail("release_details", job_id=job_id, release_ids=["s999"])
+
+
+COLUMNS = ["Series", "Have", "Aired", "Missing"]
+
+
+async def test_every_command_shows_a_series_alike(agent, stand, dark):
+    page = await agent.call("series_overview")
+    rows = [
+        next(s for s in page["library"] if s["series_id"] == dark),
+        await agent.call("series_overview", series_id=dark),
+        await agent.call("series_overview", query="Dark", season=1),
+        next(s for s in (await agent.call("wanted"))["wanted"] if s["series_id"] == dark),
+        await agent.call("add_series", tvdb_id=334824),
+    ]
+    assert page["total"] == len(page["library"]) and (await agent.call("series_overview", offset=100))["library"] == []
+    first = rows[0]["card"]
+    assert list(first) == COLUMNS and all(row["card"] == first for row in rows)
+    assert first["Series"] == "Dark (2017)" and first["Aired"] == "S3E8, 27.06.2020"
+
+
+async def test_wanted_is_the_section_of_sonarr(agent, stand, dark):
+    page = await stand.sonarr("GET", "/wanted/missing", params={"pageSize": 1000, "monitored": True})
+    answer = await agent.call("wanted")
+    assert answer["episodes_total"] == page["totalRecords"] > 0 and answer["series_total"] == len(answer["wanted"])
+    for row in answer["wanted"]:
+        shown = {
+            (int(season.removeprefix("S")), number)
+            for season, text in (part.split(": ") for part in row["card"]["Missing"].split("; "))
+            for piece in text.split(", ")
+            for number in range(int(piece.split("-")[0]), int(piece.split("-")[-1]) + 1)
+        }
+        assert shown == {
+            (e["seasonNumber"], e["episodeNumber"]) for e in page["records"] if e["seriesId"] == row["series_id"]
+        }
+
+
+async def test_details_survive_every_bad_page(agent, stand, dark):
+    job_id, _, found = await agent.search(dark, source="jackett", queries=[RUSSIAN_DARK])
+    names = ("only a magnet", "closed", "soundtrack", "redirect", "broken", "robot")
+    ids = [topic(found, name)["release_id"] for name in names]
+    answer = await agent.call("release_details", job_id=job_id, release_ids=ids)
+    magnet, login, music, redirect, broken, robot = answer["releases"]
+    assert magnet["files"] is None and "magnet" in magnet["files_error"] and "not verified" in magnet["hint"]
+    assert magnet["description"]
+    assert login["description_error"] == "the page asks for a login" and len(login["files"]) == 1
+    assert music["files"] is None and music["other_files"] == {"audio": 2}
+    assert music["separate_tracks"][0]["files"] == 2 and "without video" in music["hint"]
+    assert "internal network" in redirect["description_error"]
+    # Jackett answers 404 when the tracker sends something else instead of a .torrent.
+    assert broken["files"] is None and "code 404" in broken["files_error"]
+    assert broken["description_error"] == "the page answered with code 404"
+    # The owner can open the page in a browser, the server cannot.
+    assert "robots" in robot["description_error"] and robot["page"] and "will not help" in robot["next_step"]
+
+
+async def test_full_text_and_other_files(agent, stand, dark):
+    job_id, _, found = await agent.search(dark)
+    release_id = topic(found, "Secrets of Winden")["release_id"]
+    short = (await agent.call("release_details", job_id=job_id, release_ids=[release_id]))["releases"][0]
+    full = (await agent.call("release_details", job_id=job_id, release_ids=[release_id], full_text=True))["releases"][0]
+    assert len(short["files"]) == 8 and short["other_files"] == {"audio": 1, "subtitles": 1}
+    assert [(t["folder"], t["kind"], t["example"]) for t in short["separate_tracks"]] == [
+        ("sound", "audio", "rus.ac3"), ("subs", "subtitles", "rus.srt"),
+    ]  # fmt: skip
+    assert "Released: 2017" in full["description"] and "Released" not in short["description"]
+    # The .torrent was downloaded once: trackers limit downloads.
+    assert len([r for r in await stand.tracker_requests() if r.startswith("/dl/102")]) == 1
+
+
+async def test_slow_page_goes_to_the_background(impatient, stand, dark):
+    """A command longer than its limit, two seconds here, leaves the connection and goes on; progress arrives meanwhile."""
+    job_id, _, found = await impatient.search(dark, source="jackett", queries=[RUSSIAN_DARK])
+    ids = [topic(found, name)["release_id"] for name in ("slow", "the third one")]
+    seen = []
+
+    async def progress(done, total, message):
+        seen.append(message)
+
+    result = await impatient.raw("release_details", {"job_id": job_id, "release_ids": ids}, progress)
+    assert '"state":"running"' in result.content[0].text and "Read 1 of 2 releases" in result.content[0].text
+    assert "Read 1 of 2 releases" in seen
+    again = await impatient.call("release_details", job_id=job_id, release_ids=ids[1:])
+    assert again["releases"][0]["description"]
+    done = await impatient.finish(json.loads(result.content[0].text))
+    assert all(r["description"] and r["files"] for r in done["result"]["releases"])

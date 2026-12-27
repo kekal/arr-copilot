@@ -1,0 +1,50 @@
+---
+id: standbroken
+name: Tracker B
+description: "A site that never answers: Jackett reports an error"
+language: ru-RU
+type: public
+encoding: windows-1251
+links:
+  - http://172.17.0.1:18001/
+
+caps:
+  categorymappings:
+    - {id: 5000, cat: TV, desc: "Series"}
+    - {id: 5070, cat: TV/Anime, desc: "Anime"}
+    - {id: 3000, cat: Audio, desc: "Music"}
+
+  modes:
+    search: [q]
+    tv-search: [q, season, ep]
+
+settings: []
+
+search:
+  paths:
+    - path: site/search
+  inputs:
+    q: "{{ .Keywords }}"
+  rows:
+    selector: tr.topic
+  fields:
+    category:
+      selector: td.cat
+    title:
+      selector: a.t
+    details:
+      selector: a.t
+      attribute: href
+    download:
+      selector: a.d
+      attribute: href
+    size:
+      selector: td.s
+    seeders:
+      selector: td.up
+    date:
+      selector: td.date
+    downloadvolumefactor:
+      text: 1
+    uploadvolumefactor:
+      text: 1

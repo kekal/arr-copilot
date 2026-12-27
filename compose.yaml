@@ -1,0 +1,30 @@
+name: media-agent
+
+services:
+  media-agent:
+    build: .
+    image: media-agent
+    # The image is built here and is in no registry, so an update must never try to pull it.
+    pull_policy: build
+    restart: unless-stopped
+    read_only: true
+    tmpfs: [/tmp]
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    ports:
+      - "${PORT:-8765}:8765"
+    environment:
+      MCP_TOKEN: ${MCP_TOKEN:?set MCP_TOKEN, see README.md}
+      ALLOWED_HOSTS: ${ALLOWED_HOSTS:-}
+      SONARR_URL: ${SONARR_URL:-http://172.17.0.1:8989}
+      SONARR_API_KEY: ${SONARR_API_KEY:-}
+      JACKETT_URL: ${JACKETT_URL:-http://172.17.0.1:9117}
+      JACKETT_API_KEY: ${JACKETT_API_KEY:-}
+      JACKETT_URL_FOR_SONARR: ${JACKETT_URL_FOR_SONARR:-}
+      QBITTORRENT_URL: ${QBITTORRENT_URL:-http://172.17.0.1:8080}
+      QBITTORRENT_USERNAME: ${QBITTORRENT_USERNAME:?set QBITTORRENT_USERNAME, see README.md}
+      QBITTORRENT_PASSWORD: ${QBITTORRENT_PASSWORD:?set QBITTORRENT_PASSWORD, see README.md}
+      SONARR_CATEGORY: ${SONARR_CATEGORY:-}
+      SONARR_SEARCH_TIMEOUT: ${SONARR_SEARCH_TIMEOUT:-1800}
+      JACKETT_TRACKER_TIMEOUT: ${JACKETT_TRACKER_TIMEOUT:-120}
+      LOG_LEVEL: ${LOG_LEVEL:-INFO}

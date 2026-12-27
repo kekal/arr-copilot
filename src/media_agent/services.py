@@ -1,0 +1,99 @@
+"""Everything a tool needs, and the common way to run one."""
+
+import logging
+from collections.abc import Awaitable, Callable
+from dataclasses import dataclass, field
+from typing import Any
+
+from mcp.server.mcpserver import Context
+from mcp_types import CallToolResult, TextContent
+
+from .clients.jackett import JackettClient
+from .clients.qbittorrent import QbittorrentClient
+from .clients.sonarr import SonarrClient
+from .compact import Redactor
+from .config import Config
+from .errors import ServiceError
+from .jobs import Job, Jobs
+from .journal import Journal
+from .web import Web
+
+log = logging.getLogger(__name__)
+
+
+@dataclass
+class Services:
+    config: Config
+    redactor: Redactor
+    sonarr: SonarrClient
+    jackett: JackettClient
+    qbittorrent: QbittorrentClient
+    web: Web
+    journal: Journal
+    jobs: Jobs = field(default_factory=Jobs)
+
+    @classmethod
+    def create(cls, config: Config) -> "Services":
+        redactor = Redactor()
+        redactor.add(config.mcp_token, config.qbittorrent_password)
+        return cls(
+            config=config,
+            redactor=redactor,
+            journal=Journal(redactor),
+            sonarr=SonarrClient(config.sonarr_url, config.sonarr_api_key, redactor),
+            jackett=JackettClient(config.jackett_url, config.jackett_api_key, redactor),
+            qbittorrent=QbittorrentClient(
+                config.qbittorrent_url, config.qbittorrent_username, config.qbittorrent_password
+            ),
+            web=Web(
+                config.jackett_url,
+                (config.sonarr_url, config.jackett_url, config.jackett_url_for_sonarr, config.qbittorrent_url),
+            ),
+        )
+
+    async def close(self) -> None:
+        await self.jackett.close()
+        await self.web.close()
+
+    async def check(self) -> None:
+        """Write to the log which services answer; the server starts either way."""
+        for name, probe in (
+            ("Sonarr", self.sonarr.status),
+            ("Jackett", self.jackett.trackers),
+            ("qBittorrent", self.qbittorrent.version),
+        ):
+            try:
+                answer = await probe()
+                detail = {"Sonarr": lambda a: a["version"], "Jackett": lambda a: f"{len(a)} trackers"}.get(name, str)
+                log.info("%s is available: %s", name, detail(answer))
+            except ServiceError as error:
+                log.warning("%s: %s. %s", name, error.reason, error.next_step)
+            except Exception:
+                log.exception("%s: check failed", name)
+
+    def answer(self, value: Any, is_error: bool = False) -> CallToolResult:
+        return CallToolResult(content=[TextContent(type="text", text=self.redactor.dumps(value))], is_error=is_error)
+
+    async def run(
+        self, ctx: Context, kind: str, work: Callable[[Job], Awaitable[Any]], key: Any = None
+    ) -> CallToolResult:
+        """Run a command; after 40 seconds it goes on in the background under a job_id."""
+        job, _ = self.jobs.start(kind, work, key)
+        await self.jobs.wait(job, self.config.command_wait, reporter(ctx))
+        if job.finished is None:
+            return self.answer(
+                {**job.progress(), "hint": "The command goes on, wait for the result through job_status"}
+            )
+        self.jobs.discard(job)
+        if job.error:
+            return self.answer({**job.error.payload(), "warnings": job.warnings}, is_error=True)
+        return self.answer(job.result)
+
+
+def reporter(ctx: Context) -> Callable[[float, str], Awaitable[None]]:
+    """Progress notifications; the library sends them only if the client passed a progressToken."""
+
+    async def report(elapsed: float, message: str) -> None:
+        await ctx.report_progress(elapsed, message=message)
+
+    return report

@@ -1,0 +1,50 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: arr-copilot <arr-copilot@localhost>
+Date: Sun, 27 Dec 2026 01:23:07 +0100
+Subject: [PATCH] CommandResource: send the ManualImport fields files and
+ importMode
+
+Sonarr reads the fields of a command from the top level of the POST /api/v3/command
+body, but the generated model drops the ones the OpenAPI description leaves out,
+so ManualImport arrives without its files.
+
+Caught by tests/integration/test_libraries.py::test_manual_import_command_keeps_files
+---
+ sonarr/models/command_resource.py | 10 +++++++---
+ 1 file changed, 7 insertions(+), 3 deletions(-)
+
+diff --git a/sonarr/models/command_resource.py b/sonarr/models/command_resource.py
+index 9ceeb74..a45ca43 100644
+--- a/sonarr/models/command_resource.py
++++ b/sonarr/models/command_resource.py
+@@ -19,7 +19,7 @@ import json
+ 
+ from datetime import datetime
+ from pydantic import BaseModel, ConfigDict, Field, StrictBool, StrictInt, StrictStr
+-from typing import Any, ClassVar, Dict, Optional
++from typing import Any, ClassVar, Dict, List, Optional
+ from sonarr.models.command import Command
+ from sonarr.models.command_priority import CommandPriority
+ from sonarr.models.command_result import CommandResult
+@@ -51,7 +51,9 @@ class CommandResource(BaseModel):
+     send_updates_to_client: Optional[StrictBool] = Field(default=None, alias="sendUpdatesToClient")
+     update_scheduled_task: Optional[StrictBool] = Field(default=None, alias="updateScheduledTask")
+     last_execution_time: Optional[datetime] = Field(default=None, alias="lastExecutionTime")
+-    __properties: ClassVar[List[str]] = ["id", "name", "commandName", "message", "body", "priority", "status", "result", "queued", "started", "ended", "duration", "exception", "trigger", "clientUserAgent", "stateChangeTime", "sendUpdatesToClient", "updateScheduledTask", "lastExecutionTime"]
++    files: Optional[List[Dict[str, Any]]] = None
++    import_mode: Optional[StrictStr] = Field(default=None, alias="importMode")
++    __properties: ClassVar[List[str]] = ["id", "name", "commandName", "message", "body", "priority", "status", "result", "queued", "started", "ended", "duration", "exception", "trigger", "clientUserAgent", "stateChangeTime", "sendUpdatesToClient", "updateScheduledTask", "lastExecutionTime", "files", "importMode"]
+ 
+     model_config = ConfigDict(
+         populate_by_name=True,
+@@ -175,7 +177,9 @@ class CommandResource(BaseModel):
+             "stateChangeTime": obj.get("stateChangeTime"),
+             "sendUpdatesToClient": obj.get("sendUpdatesToClient"),
+             "updateScheduledTask": obj.get("updateScheduledTask"),
+-            "lastExecutionTime": obj.get("lastExecutionTime")
++            "lastExecutionTime": obj.get("lastExecutionTime"),
++            "files": obj.get("files"),
++            "importMode": obj.get("importMode")
+         })
+         return _obj
+ 
