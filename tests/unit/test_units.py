@@ -5,6 +5,7 @@ import base64
 import hashlib
 import logging
 import os
+import time
 from datetime import UTC, datetime, timedelta
 from types import SimpleNamespace
 
@@ -15,6 +16,7 @@ from bencode2 import bencode
 from media_agent import jobs as jobs_module
 from media_agent import web as web_module
 from media_agent.cards import card, ranges
+from media_agent.clients.guides import Site
 from media_agent.clients.jackett import JackettClient
 from media_agent.clients.sonarr import missing
 from media_agent.compact import RedactingFormatter, Redactor, clean, human_size, human_time
@@ -24,6 +26,7 @@ from media_agent.facts import comment_pages, page_key
 from media_agent.jobs import Jobs
 from media_agent.journal import Journal
 from media_agent.pages import decode, describe
+from media_agent.titles import base, from_releases, originals, search_names
 from media_agent.tools.logs import line
 from media_agent.tools.search import EPISODE_SUFFIX, jackett_release, match_series, merge
 from media_agent.tools.settings import difference
@@ -174,6 +177,66 @@ def test_journal_keeps_the_error_without_keys():
     [record] = journal.records
     assert (record["level"], record["from"]) == ("ERROR", "x") and "secret-key" not in record["message"]
     assert record["message"].startswith("Failed with ***") and "ValueError: *** is wrong" in record["message"]
+
+
+def test_titles_to_search_for():
+    skeleton = {
+        "title": "Skeleton Knight in Another World (2022)",
+        "alternateTitles": [
+            {"title": t}
+            for t in (
+                "Gaikotsu Kishi-sama, Tadaima Isekai",
+                "Gaikotsu Kishi-sama Tadaima Isekai S2",
+                "Skeleton Knight in Another World II",
+            )
+        ],
+    }
+    assert originals(skeleton) == ["Skeleton Knight in Another World", "Gaikotsu Kishi-sama, Tadaima Isekai"]
+    # The original titles are added, a shorter title of the agent takes the place of a longer one.
+    assert search_names(("Gaikotsu Kishi-sama",), skeleton) == [
+        "Gaikotsu Kishi-sama",
+        "Skeleton Knight in Another World",
+    ]
+    assert search_names((), {"title": "Dark"}) == ["Dark"]
+    assert len(search_names(tuple("abcdefg"), skeleton)) == 5
+    assert [base(t) for t in ("Name 2nd Season", "Name II", "Name S2", "Area 51", "II")] == [
+        "Name",
+        "Name",
+        "Name",
+        "Area 51",
+        "II",
+    ]
+
+
+def test_translated_titles_are_taken_from_releases():
+    first, second = "\u0415\u0451 \u043f\u043e\u0434\u0440\u0443\u0433\u0430", "\u0415\u0451 \u0434\u0440\u0443\u0433"
+    titles = [
+        f"{first} / Kanojo no Tomodachi / My Girlfriend's Friend / {second} [TV] [E12 of 12] [RUS(int), JAP+Sub]",
+        f"Kanojo no Tomodachi | {first} [2026, TV, 3 of 12] WEBRip",
+        f"{RUSSIAN_DARK} / Something Else [TV]",
+        "Kanojo no Tomodachi - 01-12 [1080p HEVC]",
+    ]
+    assert from_releases(titles, ["My Girlfriend's Friend", "Kanojo no Tomodachi"]) == [first, second]
+    assert from_releases(titles, ["Unknown"]) == []
+
+
+async def test_a_guide_is_asked_with_care():
+    asked = []
+
+    def answer(request):
+        asked.append(time.monotonic())
+        return httpx.Response(429 if "refuse" in str(request.url) else 200, json=[])
+
+    site = Site("http://guide", pause=0.2)
+    async with httpx.AsyncClient(transport=httpx.MockTransport(answer)) as client:
+        # The same question, even at the same time, is asked once, and an empty answer is remembered too.
+        assert await asyncio.gather(*(site.get(client, "/a", q="one") for _ in range(3))) == [[], [], []]
+        assert await site.get(client, "/a", q="two") == [] and len(asked) == 2
+        assert asked[1] - asked[0] >= 0.2
+        # After a refusal the site is left alone, but what is already known stays.
+        assert await site.get(client, "/a", q="refuse") is None and await site.get(client, "/a", q="three") is None
+        assert len(asked) == 3 and await site.get(client, "/a", q="one") == []
+        assert await Site("", 0).get(client, "/a") is None and len(asked) == 3
 
 
 def test_torrent():

@@ -32,6 +32,10 @@ class Config:
     jackett_tracker_timeout: float = 120
     # Clients drop a call after about a minute. A longer command goes on in the background; only the stand changes this.
     command_wait: float = 37
+    # Public guides to titles; empty turns a guide off.
+    shikimori_url: str = ""
+    wikidata_url: str = ""
+    guide_pause: float = 5
     log_level: str = "INFO"
     port: int = 8765
 
@@ -65,6 +69,7 @@ class Config:
         for name, url in urls.items():
             if not url.startswith(("http://", "https://")):
                 raise ConfigError(f"{name}: the address must begin with http:// or https://")
+        guides = text("TITLE_GUIDES", "on").lower() not in ("off", "no", "false", "0")
         level = text("LOG_LEVEL", "INFO").upper()
         if level not in ("DEBUG", "INFO", "WARNING", "ERROR", "CRITICAL"):
             raise ConfigError("LOG_LEVEL: allowed are DEBUG, INFO, WARNING, ERROR, CRITICAL")
@@ -83,6 +88,9 @@ class Config:
             sonarr_search_timeout=seconds("SONARR_SEARCH_TIMEOUT", 1800),
             jackett_tracker_timeout=seconds("JACKETT_TRACKER_TIMEOUT", 120),
             command_wait=seconds("COMMAND_WAIT", 37),
+            guide_pause=seconds("GUIDE_PAUSE", 5),
+            shikimori_url=text("SHIKIMORI_URL", "https://shikimori.io") if guides else "",
+            wikidata_url=text("WIKIDATA_URL", "https://www.wikidata.org") if guides else "",
             log_level=level,
         )
 

@@ -18,6 +18,8 @@ AGENT = os.environ["AGENT_URL"]
 TOKEN = os.environ["MCP_TOKEN"]
 # "Dark" and "Translation" in Russian: real trackers write in Russian, the escapes keep the tests in English.
 RUSSIAN_DARK = "\u0422\u044c\u043c\u0430"
+# A title only the guide of the stand knows: "Made-up name".
+MADE_UP = "\u041f\u0440\u0438\u0434\u0443\u043c\u0430\u043d\u043d\u043e\u0435 \u0438\u043c\u044f"
 TRANSLATION = "\u041f\u0435\u0440\u0435\u0432\u043e\u0434"
 CATEGORY = "tv-sonarr"
 PROJECT = "media-agent-stand"
@@ -115,7 +117,8 @@ class Stand:
         async def check():
             if name == "sonarr":
                 return (await self.http.get(f"{SONARR}/ping")).status_code == 200
-            return (await self.http.get(f"{AGENT}/health")).text == "ok"
+            url = os.environ["IMPATIENT_URL"] if name == "impatient" else AGENT
+            return (await self.http.get(f"{url}/health")).text == "ok"
 
         await until(check, 90)
 
@@ -177,7 +180,10 @@ class Stand:
     async def _set_up_jackett(self) -> None:
         async with httpx.AsyncClient(follow_redirects=True, timeout=30, base_url=JACKETT) as client:
             await client.get("/UI/Login")
-            self.jackett_key = (await client.get("/api/v2.0/server/config")).json()["api_key"]
+            config = (await client.get("/api/v2.0/server/config")).json()
+            self.jackett_key = config["api_key"]
+            # The cache would hide every change in the behaviour of the tracker.
+            await client.post("/api/v2.0/server/config", json={**config, "cache_enabled": False})
             for tracker in ("standtracker", "standbroken"):
                 config = (await client.get(f"/api/v2.0/indexers/{tracker}/Config")).json()
                 await client.post(f"/api/v2.0/indexers/{tracker}/Config", json=config)

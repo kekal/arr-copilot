@@ -3,7 +3,7 @@
 import asyncio
 import json
 
-from stand import RUSSIAN_DARK, topic
+from stand import MADE_UP, RUSSIAN_DARK, topic
 
 
 async def site_queries(stand) -> list[str]:
@@ -103,6 +103,38 @@ async def test_errors_of_a_search(agent, stand, dark):
 
 
 COLUMNS = ["Series", "Have", "Aired", "Missing"]
+
+
+async def test_the_original_title_is_always_searched(agent, stand, dark):
+    """A translation made up by the agent finds nothing by itself."""
+    _, done, releases = await agent.search(dark, source="jackett", queries=["Some made up translation"])
+    assert "Dark" in done["result"]["searched_titles"] and len(releases) >= 9
+    # Here the trackers write only the translation, so the guide has to tell that it belongs to this series.
+    assert done["result"]["translated_titles"] == {"from_guides": [RUSSIAN_DARK]}
+    # A release found by Sonarr has both titles, and no guide is needed.
+    _, done, _ = await agent.search(dark, source="sonarr")
+    assert done["result"]["translated_titles"] == {"from_releases": [RUSSIAN_DARK]}
+
+
+async def test_guides_to_titles(agent, stand, dark, bebop):
+    found = await agent.call("series_overview", query=MADE_UP)
+    assert [m["series_id"] for m in found["matches"]] == [bebop] and "guide" in found["hint"]
+    await stand.tracker(torznab="empty", site="empty")
+    for _ in range(2):
+        _, done, _ = await agent.search(dark)
+        assert done["result"]["translated_titles"] == {"from_guides": [RUSSIAN_DARK]}
+    # Everything was asked once, however often it is needed.
+    asked = [r for r in await stand.tracker_requests() if r.startswith(("/api/animes", "/w/api.php"))]
+    assert len(asked) == len(set(asked)) and len(asked) <= 5
+
+
+async def test_a_broken_guide_is_left_alone(impatient, stand, dark):
+    await stand.restart("impatient")
+    await stand.tracker(guides="error", torznab="empty", site="empty")
+    for _ in range(2):
+        _, done, releases = await impatient.search(dark)
+        assert releases == [] and "translated_titles" not in done["result"]
+    assert len([r for r in await stand.tracker_requests() if r.startswith("/w/api.php")]) == 1
 
 
 async def test_every_command_shows_a_series_alike(agent, stand, dark):

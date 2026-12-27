@@ -30,6 +30,7 @@ DEFAULTS = {
     "torznab": "normal",  # normal, empty, error, slow
     "slow_pages": 0,
     "slow_seconds": 0,
+    "guides": "normal",  # normal, error
     "site": "normal",  # normal, empty, slow
     "grown": [],  # topics that got their new episodes
     "titles": {},
@@ -146,6 +147,8 @@ class Handler(BaseHTTPRequestHandler):
             self.send(json.dumps(requests), "application/json")
         elif url.path == "/torznab/api":
             self.torznab(query)
+        elif url.path in ("/api/animes", "/w/api.php"):
+            self.guide(url.path, query)
         elif url.path == "/site/search":
             self.site(query)
         elif match := re.fullmatch(r"/dl/(\d+)\.torrent", url.path):
@@ -154,6 +157,24 @@ class Handler(BaseHTTPRequestHandler):
             self.topic(TOPICS[int(match[1])])
         else:
             self.send("ok" if url.path == "/" else "not found", status=200 if url.path == "/" else 404)
+
+    def guide(self, path, query):
+        """The guides to titles: Shikimori knows Cowboy Bebop, Wikidata knows Dark."""
+        if state["guides"] == "error":
+            return self.send("broken", status=500)
+        if path == "/api/animes":
+            words = query.get("search", "").lower()
+            known = [{"name": "Cowboy Bebop", "russian": catalog.MADE_UP}, {"name": "Bebop Mini", "russian": "x"}]
+            answer = [a for a in known if words and any(words in value.lower() for value in a.values())]
+        elif query["action"] == "query":
+            words = query["srsearch"]
+            hit = "P4835=334824" in words or words.startswith(f"{catalog.RUSSIAN_DARK} ")
+            answer = {"query": {"search": [{"title": "Q1"}] if hit else []}}
+        else:
+            claims = {"P4835": [{"mainsnak": {}}, {"mainsnak": {"datavalue": {"value": "334824"}}}]}
+            labels = {"ru": {"value": catalog.RUSSIAN_DARK}, "en": {"value": "Dark"}}
+            answer = {"entities": {"Q1": {"labels": labels, "aliases": {}, "claims": claims}}}
+        self.send(json.dumps(answer), "application/json")
 
     def torznab(self, query):
         if query.get("t") == "caps":

@@ -8,6 +8,7 @@ from typing import Any
 from mcp.server.mcpserver import Context
 from mcp_types import CallToolResult, TextContent
 
+from .clients.guides import Guides
 from .clients.jackett import JackettClient
 from .clients.qbittorrent import QbittorrentClient
 from .clients.sonarr import SonarrClient
@@ -29,6 +30,7 @@ class Services:
     jackett: JackettClient
     qbittorrent: QbittorrentClient
     web: Web
+    guides: Guides
     journal: Journal
     jobs: Jobs = field(default_factory=Jobs)
 
@@ -45,6 +47,7 @@ class Services:
             qbittorrent=QbittorrentClient(
                 config.qbittorrent_url, config.qbittorrent_username, config.qbittorrent_password
             ),
+            guides=Guides(config.shikimori_url, config.wikidata_url, config.guide_pause),
             web=Web(
                 config.jackett_url,
                 (config.sonarr_url, config.jackett_url, config.jackett_url_for_sonarr, config.qbittorrent_url),
@@ -54,6 +57,7 @@ class Services:
     async def close(self) -> None:
         await self.jackett.close()
         await self.web.close()
+        await self.guides.close()
 
     async def check(self) -> None:
         """Write to the log which services answer; the server starts either way."""

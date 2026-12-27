@@ -60,6 +60,9 @@ services:
       QBITTORRENT_URL: http://172.17.0.1:18080
       QBITTORRENT_USERNAME: admin
       QBITTORRENT_PASSWORD: adminadmin
+      SHIKIMORI_URL: http://172.17.0.1:18000
+      WIKIDATA_URL: http://172.17.0.1:18000
+      GUIDE_PAUSE: 0.2
       LOG_LEVEL: DEBUG
 
   # The same server with short timeouts and a category of its own.

@@ -18,6 +18,7 @@ from ..errors import ServiceError
 from ..jobs import MAX_WAIT, Job
 from ..pages import describe
 from ..services import Services, reporter
+from ..titles import base, from_guides, from_releases, known_titles, search_names, simple
 from ..torrent import Torrent, TorrentError, magnet_hash, parse_torrent
 
 PARALLEL_TRACKERS = 4
@@ -86,6 +87,9 @@ class Search:
     season: int
     target: dict[str, int] = field(default_factory=dict)
     releases: dict[str, Release] = field(default_factory=dict)
+    # The titles the trackers were asked for, and translated ones for another search.
+    searched: list[str] = field(default_factory=list)
+    translated: dict[str, list[str]] = field(default_factory=dict)
 
     def add(self, release: Release) -> None:
         self.releases[release.id] = release
@@ -152,7 +156,7 @@ def register(mcp: MCPServer, services: Services) -> None:
             list[str] | None,
             Field(
                 max_length=4,
-                description="Up to four titles for Jackett: the original one and the one used by the trackers",
+                description="Titles for the trackers, the original one first. The server adds the titles known to Sonarr by itself",
             ),
         ] = None,
         trackers: Annotated[
@@ -308,11 +312,6 @@ def season_counts(series: dict) -> list[dict]:
     ]
 
 
-def simple(title: str) -> str:
-    # Russian titles are written with or without the dots over this letter.
-    return re.sub(r"[\W_]+", " ", title.casefold().replace("\u0451", "\u0435")).strip()
-
-
 def match_series(library: list[dict], query: str) -> list[dict]:
     """Exact titles first; otherwise every series that has the words in one of its titles."""
     wanted = simple(query)
@@ -320,7 +319,7 @@ def match_series(library: list[dict], query: str) -> list[dict]:
         return []
     exact, partial = [], []
     for series in library:
-        titles = {simple(t) for t in [series["title"], *(a["title"] for a in series.get("alternateTitles") or [])]}
+        titles = {simple(t) for t in known_titles(series)}
         if wanted in titles:
             exact.append(series)
         elif any(f" {wanted} " in f" {title} " for title in titles):
@@ -328,9 +327,38 @@ def match_series(library: list[dict], query: str) -> list[dict]:
     return exact or partial
 
 
+async def translated_query(services: Services, query: str, library: list[dict]) -> tuple[list[dict], list[dict]]:
+    """Series the guides know under this title: those of the library, and records of Sonarr for the others."""
+    by_name, anime = await asyncio.gather(services.guides.series(query), services.guides.anime(query))
+    wanted = simple(query)
+    # A guide also returns everything that merely looks alike.
+    ids = [i["tvdb_id"] for i in by_name if any(wanted in simple(t) for t in i["translated"])]
+    originals = [base(i["original"]) for i in anime if wanted in simple(i["translated"])]
+    own = [s for s in library if s["tvdbId"] in ids]
+    own += [s for title in dict.fromkeys(originals) for s in match_series(library, title) if s not in own]
+    if own:
+        return own[:5], []
+    terms = [f"tvdb:{i}" for i in ids[:2]] + list(dict.fromkeys(originals))[:1]
+    looked = await asyncio.gather(*(services.sonarr.lookup(term) for term in terms))
+    return [], [series for found in looked for series in found[:1]]
+
+
 async def suggestions(services: Services, query: str, library: list[dict]) -> dict:
     own = {s["tvdbId"]: s["id"] for s in library}
-    found = (await services.sonarr.lookup(query))[:5]
+    looked = await services.sonarr.lookup(query)
+    in_library: list[dict] = []
+    guided: list[dict] = []
+    # The guides are the last resort: only for a title in another alphabet that Sonarr could not match with the library.
+    if not query.isascii() and not any(s["tvdbId"] in own for s in looked[:5]):
+        in_library, guided = await translated_query(services, query, library)
+    if in_library:
+        return {
+            "matches": await cards(services, in_library),
+            "total": len(in_library),
+            "hint": "Found through a guide to translated titles, not by the title in Sonarr. Check that this is the series "
+            "the person means, then use series_id",
+        }
+    found = list({s["tvdbId"]: s for s in [*guided, *looked[:5]]}.values())[:6]
     known = {s["tvdbId"] for s in found}
     rows = {r["series_id"]: r["card"] for r in await cards(services, [s for s in library if s["tvdbId"] in known])}
     options = [
@@ -399,12 +427,19 @@ async def search(
         else:
             job.hint = "Sonarr found nothing, start a search with source=jackett"
     if source == "jackett" or (source == "auto" and not result.releases):
-        found = await jackett_search(services, job, names or (series["title"],), trackers)
+        result.searched = search_names(names, series)
+        found = await jackett_search(services, job, tuple(result.searched), trackers)
         for release in found:
             result.add(release)
         job.hint = ("Sonarr found nothing, these releases are from Jackett. " if source == "auto" else "") + (
             "Drop what does not fit" if found else "Nothing found, try other titles in queries"
         )
+    # What the trackers themselves write is worth more than a guide, so a guide is asked only without that.
+    written = from_releases([r.title for r in result.releases.values()], known_titles(series))
+    result.translated = {
+        "from_releases": written,
+        "from_guides": [] if written else await from_guides(services.guides, series),
+    }
     for release in result.releases.values():
         keys = [facts.page_key(release.page) if release.page else None, release.hash]
         known = [previous[key] for key in keys if key in previous]
@@ -540,7 +575,13 @@ def status(job: Job, offset: int, limit: int) -> dict:
     elif isinstance(job.result, Search):
         releases = list(job.result.releases.values())
         page = releases[offset : offset + limit]
-        result["result"] = {"total": len(releases), "offset": offset, "releases": [r.fact() for r in page]}
+        result["result"] = {
+            "total": len(releases),
+            "offset": offset,
+            "searched_titles": job.result.searched,
+            "translated_titles": job.result.translated,
+            "releases": [r.fact() for r in page],
+        }
         if offset + limit < len(releases):
             result["result"]["next_offset"] = offset + limit
     else:

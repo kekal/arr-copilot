@@ -7,7 +7,8 @@ TOPIC = "Baran bo Odar"
 
 async def test_a_series_outside_the_library_is_offered(agent, stand):
     found = await agent.call("series_overview", query=RUSSIAN_DARK)
-    assert found["found_in_library"] is False
+    # Sonarr alone does not know every translated title, the guide knows which series it is.
+    assert found["found_in_library"] is False and found["options"][0]["tvdb_id"] == 334824
     found = await agent.call("series_overview", query="Dark")
     option = next(o for o in found["options"] if o["tvdb_id"] == 334824)
     assert (option["title"], option["year"], option["seasons"], option["in_library"]) == ("Dark", 2017, 3, False)

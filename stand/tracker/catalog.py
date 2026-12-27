@@ -41,6 +41,8 @@ class Topic:
 # Titles in Russian, as trackers write them: "Dark" and "Cowboy Bebop". The escapes keep this file in English.
 RUSSIAN_DARK = "\u0422\u044c\u043c\u0430"
 RUSSIAN_BEBOP = "\u041a\u043e\u0432\u0431\u043e\u0439 \u0411\u0438\u0431\u043e\u043f"
+# "Made-up name": a translation that only the guide of the stand knows.
+MADE_UP = "\u041f\u0440\u0438\u0434\u0443\u043c\u0430\u043d\u043d\u043e\u0435 \u0438\u043c\u044f"
 DARK = f"dark {RUSSIAN_DARK.lower()}"
 BEBOP = f"cowboy bebop {RUSSIAN_BEBOP.lower()}"
 
