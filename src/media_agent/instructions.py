@@ -82,7 +82,8 @@ value that repeats in the next row is written in full again, never as "same" or 
 In release is what the files of the release are, In library what these seasons have now, New the episodes an import \
 would add, Overwrites the episodes an import would overwrite and whether the library has the same files or different \
 ones, Imported whether this very release was imported before and whether another one has taken its place since. The numbers come from the names of the files: before an import check them \
-with download_id. Below the table write at most one line for a release and only what helps to decide, for example that \
+with download_id. If the answer has the field problem, say it before the table: then the facts are incomplete, and \
+nothing may be imported or removed by this table. Below the table write at most one line for a release and only what helps to decide, for example that \
 nothing in it is new and the record can be removed. Do not retell the messages of Sonarr, and do not make up a Russian \
 title that is not stated.
 

@@ -160,9 +160,10 @@ async def pending_list(services: Services) -> dict:
     queue = await fresh_queue(services)
     unfinished = len({r.get("downloadId") for r in queue if r.get("trackedDownloadState") in ACTIVE})
     waiting = len({r.get("downloadId") for r in queue if is_waiting(r) and r.get("downloadId")})
-    rows = await table(services, queue)
+    rows, problem = await table(services, queue)
     return {
         "total": waiting,
+        "problem": problem,
         "table": rows,
         "not_ready": unfinished,
         "hint": (f"Still downloading or importing: {unfinished}. " if unfinished else "")

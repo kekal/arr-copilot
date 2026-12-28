@@ -29,7 +29,7 @@ from media_agent.jobs import Jobs
 from media_agent.journal import Journal
 from media_agent.main import Guard
 from media_agent.pages import Descriptions, decode, describe
-from media_agent.pending import cells
+from media_agent.pending import cells, table
 from media_agent.rows import episodes, episodes_in_title, height, row, sound_inside, video_format, without_empty
 from media_agent.selection import all_but, find_files, with_tracks
 from media_agent.titles import Names, base, from_releases, looks_like, originals, search_names
@@ -311,11 +311,41 @@ def test_row_of_the_queue():
     ]  # fmt: skip
     assert row(release[:3], imported=past, own=[])[-1] == "yes, but later deleted from the library"
     # The files are not known: only what Sonarr supposes.
-    assert row([], expected=(3, 4)) == ["S1: 3-4, not verified", "S1: 1-3", "S1: 4", "S1: 3, not known whether the files are the same", "no"]
+    assert row([], expected=(3, 4)) == ["S1: 3-4, not verified", "S1: 1-3", "not stated", "not stated", "no"]
+    assert row([], expected=(3, 4), imported=past)[-1] == "yes, S1: 1-3"
     strange = row([{"name": "R/one.mkv", "size_bytes": 1}, {"name": "R/two.mkv", "size_bytes": 1}])
     assert strange == ["not recognised: 2 files", "S1: 1-3", *["not stated"] * 3]
     # A pack of a series with one season needs no season, with several it stays open.
     assert row(season=None)[0] == "S1: 1-4"
+
+
+async def test_the_queue_without_qbittorrent():
+    asked = []
+
+    class Fake:
+        def __getattr__(self, name):
+            async def answer(*args):
+                if name == "all_files":
+                    asked.append(args)
+                    raise ServiceError("qBittorrent", "has banned the login", "Wait an hour", status=status)
+                return {"series_by_id": {"id": 1, "title": "Dark"}, "russian": {}, "comment": ""}.get(name, [])
+
+            return answer
+
+    fake = Fake()
+    services = SimpleNamespace(sonarr=fake, qbittorrent=fake, names=fake)
+    episode = {"seasonNumber": 1, "episodeNumber": 12}
+    waiting = {"status": "completed", "trackedDownloadState": "importPending", "seriesId": 1, "episode": episode}
+    queue = [waiting | {"downloadId": i, "title": i} for i in ("A", "B", "C")]
+    status = None
+    rows, problem = await table(services, queue)
+    # Asked once, said aloud, and the guess of Sonarr is not called a new episode.
+    assert len(asked) == 1 and "has banned the login" in problem and "Wait an hour" in problem and len(rows) == 3
+    assert all("New" not in r["columns"] and "Overwrites" not in r["columns"] for r in rows)
+    # A deleted torrent is an ordinary thing.
+    status = 404
+    rows, problem = await table(services, queue)
+    assert len(asked) == 4 and problem is None and len(rows) == 3
 
 
 async def test_russian_titles_are_kept(tmp_path):

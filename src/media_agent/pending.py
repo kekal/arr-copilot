@@ -78,6 +78,17 @@ def cells(
         for e in found.get(file["name"], [])
         if e["id"] in have and facts.same_size(file["size_bytes"], own_files[e["episodeFileId"]], sizes)
     }
+    if supposed:
+        # Without the list of files a new episode would be a guess, only the history of imports is certain.
+        past = [e for ids in imported.values() for e in episodes if e["id"] in ids]
+        return {
+            "In release": listed or UNKNOWN,
+            "In library": by_season([e for e in episodes if e.get("episodeFileId") in own_files and e["seasonNumber"] == season])
+            or (NOTHING if season is not None else UNKNOWN),
+            "New": UNKNOWN,
+            "Overwrites": UNKNOWN,
+            "Imported": f"yes, {by_season(past)}" if past else "no",
+        }
     taken = {i for ids in imported.values() for i in ids if i in in_release}
 
     def of(ids: set[int]) -> str:
@@ -88,14 +99,11 @@ def cells(
         overwrites = new = done = UNKNOWN
     else:
         new = of(set(in_release) - have) or NOTHING
-        if supposed and have:
-            overwrites = f"{of(have)}, not known whether the files are the same"
-        else:
-            parts = [("the library has the same files", same), ("the library has different files", have - same)]
-            overwrites = "; ".join(f"{of(ids)}, {text}" for text, ids in parts if ids) or NOTHING
+        parts = [("the library has the same files", same), ("the library has different files", have - same)]
+        overwrites = "; ".join(f"{of(ids)}, {text}" for text, ids in parts if ids) or NOTHING
         done = "no" if not taken else "yes" if taken == set(in_release) and not unknown else f"partly, {of(taken)}"
         # What was imported from here and is not in the library any more.
-        gone = taken - same if files else set()
+        gone = taken - same
         for ids, text in ((gone & have, "later replaced by another release"), (gone - have, "later deleted from the library")):
             if ids:
                 done += f", but {text}" if ids == taken else f", but {of(ids)} {text}"
@@ -120,20 +128,32 @@ def state(records: list[dict]) -> str:
     return f"downloading, {int((size - left) * 100 / size)}%" if size else "downloading"
 
 
-async def table(services: Services, queue: list[dict]) -> list[dict]:
+async def table(services: Services, queue: list[dict]) -> tuple[list[dict], str | None]:
+    """The rows, and what is wrong if the files of the releases could not be read."""
     sonarr = services.sonarr
     groups: dict[str, list[dict]] = {}
     for record in queue:
         if record.get("downloadId"):
             groups.setdefault(record["downloadId"], []).append(record)
     gate = asyncio.Semaphore(PARALLEL)
+    lists: dict[str, list] = {}
+    problem = None
+    for download_id in groups:
+        try:
+            lists[download_id] = [f for f in await services.qbittorrent.all_files(download_id) if f.wanted]
+        except ServiceError as error:
+            if error.status == 404:
+                continue  # Deleted from qBittorrent; the rest of the row is still useful.
+            # One failure is enough: more failed logins would only make a ban longer.
+            problem = (
+                f"qBittorrent {error.reason}. The files of the releases are not known, so nobody can tell which episodes "
+                f"are new and what an import would overwrite. {error.next_step}"
+            )
+            break
 
     async def release(download_id: str) -> dict[str, Any]:
         async with gate:
-            try:
-                files = [f for f in await services.qbittorrent.all_files(download_id) if f.wanted]
-            except ServiceError:
-                files = []  # Gone from qBittorrent; the rest of the row is still useful.
+            files = lists.get(download_id) or []
             history = await sonarr.download_history(download_id)
         grabbed = [r for r in history if r["eventType"] == facts.GRABBED]
         data = [r.get("data") or {} for r in grabbed]
@@ -157,7 +177,7 @@ async def table(services: Services, queue: list[dict]) -> list[dict]:
         }
 
     releases = await asyncio.gather(*(release(i) for i in groups))
-    pages = await facts.comment_pages(services, [r["id"] for r in releases if not r["page"]])
+    pages = {} if problem else await facts.comment_pages(services, [r["id"] for r in releases if not r["page"]])
 
     async def about(series_id: int) -> tuple:
         async with gate:
@@ -212,7 +232,7 @@ async def table(services: Services, queue: list[dict]) -> list[dict]:
     return [
         {"download_id": r["download_id"], "series_id": r["series_id"], "columns": columns}
         for r, columns in zip(rows, shown, strict=True)
-    ]
+    ], problem
 
 
 def link(tracker: str | None, page: str | None) -> str | None:
