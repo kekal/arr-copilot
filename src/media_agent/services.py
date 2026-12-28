@@ -20,6 +20,7 @@ from .errors import ServiceError
 from .jobs import Job, Jobs
 from .journal import Journal
 from .pages import Descriptions
+from .titles import Names
 from .web import Web
 
 log = logging.getLogger(__name__)
@@ -38,9 +39,12 @@ class Services:
     cookies: Cookies
     jobs: Jobs = field(default_factory=Jobs)
     descriptions: Descriptions = field(init=False)
+    names: Names = field(init=False)
 
     def __post_init__(self) -> None:
         self.descriptions = Descriptions(self.web.fetch)
+        folder = self.config.state_folder
+        self.names = Names(self.guides, Path(folder) / "titles.json" if folder else None)
 
     @classmethod
     def create(cls, config: Config) -> "Services":

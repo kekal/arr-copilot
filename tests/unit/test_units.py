@@ -29,9 +29,10 @@ from media_agent.jobs import Jobs
 from media_agent.journal import Journal
 from media_agent.main import Guard
 from media_agent.pages import Descriptions, decode, describe
+from media_agent.pending import cells
 from media_agent.rows import episodes, episodes_in_title, height, row, sound_inside, video_format, without_empty
 from media_agent.selection import all_but, find_files, with_tracks
-from media_agent.titles import base, from_releases, looks_like, originals, search_names
+from media_agent.titles import Names, base, from_releases, looks_like, originals, search_names
 from media_agent.tools.logs import line
 from media_agent.tools.search import EPISODE_SUFFIX, jackett_release, match_series, merge
 from media_agent.tools.settings import difference
@@ -285,6 +286,53 @@ def test_row_of_a_release():
     # An address that would break the table is not made a link.
     assert row(release | {"page": "javascript:x"}, {})["columns"]["Tracker"] == "T"
     assert row(release | {"page": "https://t.example/a|b"}, {})["columns"]["Tracker"] == "T"
+
+
+def test_row_of_the_queue():
+    episodes = [
+        {"id": 100 + n, "seasonNumber": 1, "episodeNumber": n, "absoluteEpisodeNumber": n, "episodeFileId": n if n < 4 else 0}
+        for n in range(1, 6)
+    ]
+    library = [{"id": n, "size": 1000 + n} for n in (1, 2, 3)]
+    release = [{"name": f"R/x - {n:02d}.mkv", "size_bytes": 1000 + n} for n in (1, 2, 3, 4)]
+
+    def row(files=release, sizes=None, imported=None, season=1, expected=(), own=library):
+        found = cells(files, episodes, own, sizes or {}, imported or {}, season, list(expected))
+        return [found[name] for name in ("In release", "In library", "New", "Overwrites", "Imported")]
+
+    assert row() == ["S1: 1-4", "S1: 1-3", "S1: 4", "S1: 1-3, the library has the same files", "no"]
+    past = {f"/d/R/x - {n:02d}.mkv": [100 + n] for n in (1, 2, 3)}
+    assert row(imported=past)[-1] == "partly, S1: 1-3" and row(release[:3], imported=past)[-1] == "yes"
+    # Sound joined after the import has changed the size, a different file has replaced another one.
+    changed = [{"id": 1, "size": 5}, {"id": 2, "size": 6}, library[2]]
+    assert row(release[:3], sizes={1: 1001}, imported=past, own=changed)[-2:] == [
+        "S1: 1, 3, the library has the same files; S1: 2, the library has different files",
+        "yes, but S1: 2 later replaced by another release",
+    ]  # fmt: skip
+    assert row(release[:3], imported=past, own=[])[-1] == "yes, but later deleted from the library"
+    # The files are not known: only what Sonarr supposes.
+    assert row([], expected=(3, 4)) == ["S1: 3-4, not verified", "S1: 1-3", "S1: 4", "S1: 3, not known whether the files are the same", "no"]
+    strange = row([{"name": "R/one.mkv", "size_bytes": 1}, {"name": "R/two.mkv", "size_bytes": 1}])
+    assert strange == ["not recognised: 2 files", "S1: 1-3", *["not stated"] * 3]
+    # A pack of a series with one season needs no season, with several it stays open.
+    assert row(season=None)[0] == "S1: 1-4"
+
+
+async def test_russian_titles_are_kept(tmp_path):
+    asked = []
+
+    class Guide:
+        async def by_tvdb_id(self, tvdb_id):
+            asked.append(tvdb_id)
+            return [RUSSIAN_DARK] if tvdb_id == 1 else []
+
+    known, unknown = {"id": 7, "tvdbId": 1, "title": "Dark"}, {"id": 8, "tvdbId": 2, "title": "Light"}
+    written = {"id": 9, "tvdbId": 3, "title": "Night"}
+    wanted = [(known, []), (unknown, []), (written, [f"{RUSSIAN_DARK} / Night [TV]"])]
+    path = tmp_path / "titles.json"
+    assert await Names(Guide(), path).russian(wanted) == {7: RUSSIAN_DARK, 9: RUSSIAN_DARK} and asked == [1, 2]
+    # After a restart only the unknown one is asked for again.
+    assert await Names(Guide(), path).russian(wanted) == {7: RUSSIAN_DARK, 9: RUSSIAN_DARK} and asked == [1, 2, 2]
 
 
 def test_an_empty_column_is_dropped():

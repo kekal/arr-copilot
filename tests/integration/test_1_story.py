@@ -58,7 +58,12 @@ async def test_d_first_episodes(agent, stand, dark):
     await stand.waiting(download_id)
 
     pending = await agent.call("pending_imports")
-    assert [d["download_id"] for d in pending["downloads"]] == [download_id]
+    assert [d["download_id"] for d in pending["table"]] == [download_id]
+    row = pending["table"][0]["columns"]
+    names = ["Series", "Russian title", "Release", "In release", "In library", "New", "Overwrites", "Imported"]
+    assert list(row) == names and row["Series"] == "Dark" and row["Russian title"] == RUSSIAN_DARK
+    assert row["Release"].startswith("[Chaos](http") and row["In release"] == row["New"] == "S1: 1-4"
+    assert (row["In library"], row["Overwrites"], row["Imported"]) == ("nothing", "nothing", "no")
     one = await agent.call("pending_imports", download_id=download_id)
     assert len(one["to_import"]) == 4 and one["series"]["card"]["Series"] == "Dark (2017)"
 

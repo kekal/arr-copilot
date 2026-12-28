@@ -14,12 +14,12 @@ from .. import facts, instructions
 from ..cards import card, cards
 from ..errors import ServiceError
 from ..jobs import Job
+from ..pending import WAITING, table
 from ..services import Services
 from ..torrent import AUDIO, SUBTITLES, Torrent
 from .grab import check_episodes, language_objects, quality_object
 from .search import READ, page_description
 
-WAITING = {"importPending", "importBlocked"}
 ACTIVE = {"downloading", "importing"}
 REFRESH_SECONDS = 10
 IMPORT_TIMEOUT = 2 * 60 * 60
@@ -157,26 +157,16 @@ async def fresh_queue(services: Services) -> list[dict]:
 
 
 async def pending_list(services: Services) -> dict:
-    groups: dict[str, list[dict]] = {}
     queue = await fresh_queue(services)
     unfinished = len({r.get("downloadId") for r in queue if r.get("trackedDownloadState") in ACTIVE})
-    for record in queue:
-        if is_waiting(record) and record.get("downloadId"):
-            groups.setdefault(record["downloadId"], []).append(record)
+    waiting = len({r.get("downloadId") for r in queue if is_waiting(r) and r.get("downloadId")})
+    rows = await table(services, queue)
     return {
-        "total": len(groups),
-        "downloads": [
-            {
-                "download_id": download_id,
-                "title": records[0].get("title"),
-                "reasons": reasons(records)[:5],
-                "sonarr_guess": queue_guess(records),
-            }
-            for download_id, records in groups.items()
-        ],
+        "total": waiting,
+        "table": rows,
         "not_ready": unfinished,
-        "hint": (f"Still downloading or importing: {unfinished}, the progress is in downloads. " if unfinished else "")
-        + ("Details: pending_imports with download_id" if groups else "Nothing waits for an import"),
+        "hint": (f"Still downloading or importing: {unfinished}. " if unfinished else "")
+        + ("Show table as it is. Details of a release: pending_imports with download_id" if waiting else "Nothing waits for an import"),
     }
 
 

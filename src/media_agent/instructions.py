@@ -20,13 +20,19 @@ separate files; original | Russian inside; signs in separate files |"""
 RELEASE_RULES = """\
 The server gives this table ready in the field table: every row, every column, the order; a column with no \
 data in any row is already dropped. Copy it word for word, \
-the link in Tracker included, never leave out a row or a column, and never sort or join tables yourself: the last \
+the link and repeated values too, never leave out a row or a column, and never sort or join tables yourself: the last \
 answer always has all the releases opened so far. Correct Episodes only when \
 the files and the library show other numbers. You fill in the last two columns. Translation: what the title, the \
 folders of the tracks and the description say about it, as it is written there, with every name, for example \
 "DUB (Company C)"; then which tracks there are and whether each is inside the video or in separate files. \
 Subtitles: languages and where they are. Write "not stated" in a cell you know nothing about, and \
 drop one of these two columns if you know nothing in every row."""
+
+QUEUE_TABLE = """\
+| Series | Russian title | Release | In release | In library | New | Overwrites | Imported |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| Series A | Name A | [Tracker A](https://a.example/1), 4.2 GB | S1: 1-12 | S1: 1-11 | S1: 12 | \
+S1: 1-11, the library has the same files | partly, S1: 1-11 |"""
 
 SERIES_TABLE = """\
 | Series | Have | Aired | Missing |
@@ -68,6 +74,17 @@ last episode with a file, "Aired" the last one that has come out, both with the 
 that there are none. "Missing" are the episodes from the section Wanted; do not look for other gaps and do not mention \
 them unless the person asks. Write everything else below the table. Releases have a table of their own, see \
 "Choice".
+
+The look of the queue. pending_imports without parameters gives the field table, a row for every release in the queue \
+of Sonarr. Show it as a table with its columns, all of them, word for word and in its order, a single release too. A \
+value that repeats in the next row is written in full again, never as "same" or a dash: \
+{QUEUE_TABLE}
+In release is what the files of the release are, In library what these seasons have now, New the episodes an import \
+would add, Overwrites the episodes an import would overwrite and whether the library has the same files or different \
+ones, Imported whether this very release was imported before and whether another one has taken its place since. The numbers come from the names of the files: before an import check them \
+with download_id. Below the table write at most one line for a release and only what helps to decide, for example that \
+nothing in it is new and the record can be removed. Do not retell the messages of Sonarr, and do not make up a Russian \
+title that is not stated.
 
 Do not trust the numbers. The season and the episodes in the title of a release and in the guess of Sonarr are often \
 wrong. Sonarr puts the first season when it could not find out the real one. A second season may be called like a \
@@ -185,6 +202,7 @@ The main points:
 - Do not trust the numbers of seasons and episodes in titles and in the guesses of Sonarr, compare with the files and \
 the library.
 - Show every release of the season, in the ready table of release_details, with all its columns and in its order.
+- Show the queue as the ready table of pending_imports.
 - Download only what the person has chosen.
 - Import only when the person has asked for it. A question about the progress is not a request.
 - The person decides about replacing a file and about any doubt at the import.
@@ -276,7 +294,8 @@ TOOLS = {
     ),
     "pending_imports": (
         READ_GUIDE
-        + "Shows what was downloaded but not imported. Without parameters returns the list, with download_id the files, the "
+        + "Shows what was downloaded but not imported. Without parameters returns the queue as a ready table: show it as it is, "
+        "every column and row, without retelling it in words. With download_id returns the files, the "
         "library, the episodes and the matches by size. The series, the season and the episodes are for you to find out. Do "
         "not trust the guess of Sonarr, above all the first season. Files that match by size show the right numbering. "
         'Reasons like "Unable to determine if file is a sample", "Unknown Series" or "Series title mismatch" mean that '

@@ -1,11 +1,17 @@
 """Which titles to search for. Translators invent freely, so the original title leads and a translation only helps."""
 
 import asyncio
+import json
+import logging
 import re
+from pathlib import Path
 
 from .clients.guides import Guides
 
+log = logging.getLogger(__name__)
 MAX_NAMES = 5
+# The guides answer with pauses; what they have not said by then comes with the next answer.
+GUIDES_WAIT = 20
 CYRILLIC = re.compile(r"[\u0400-\u04ff]")
 # "II", "2nd Season", "S2", "TV-2" at the end: trackers write the number of a season in their own way.
 SEASON_SUFFIX = re.compile(r"(?i)[\s:,-]+(s\d+|season \d+|\d+(st|nd|rd|th) season|part \d+|tv-?\d*|i{2,3}|iv|\d)$")
@@ -106,6 +112,55 @@ async def from_guides(guides: Guides, series: dict) -> list[str]:
     for title in [*by_id, *found]:
         unique.setdefault(simple(base(title)), base(title))
     return list(unique.values())[:4]
+
+
+class Names:
+    """Russian titles of the series of the library. A title does not change, so it is asked for once and kept."""
+
+    def __init__(self, guides: Guides, path: Path | None = None):
+        self._guides = guides
+        self._path = path
+        self._known: dict[str, str] = {}
+        self._asking: dict[str, asyncio.Task] = {}
+        try:
+            if path and path.exists():
+                self._known = {str(k): str(v) for k, v in json.loads(path.read_text("utf-8")).items()}
+        except (OSError, ValueError, AttributeError) as error:
+            log.warning("The kept titles could not be read: %s", type(error).__name__)
+
+    async def russian(self, wanted: list[tuple[dict, list[str]]]) -> dict[int, str]:
+        """For every series and the titles of its releases, which often name both: the title by the id of the series."""
+        for series, releases in wanted:
+            key = str(series.get("tvdbId") or series["title"])
+            if key in self._known or key in self._asking:
+                continue
+            own = [t for t in known_titles(series) if CYRILLIC.search(t)] or from_releases(releases, known_titles(series))
+            if own:
+                self._keep(key, own[0])
+            else:
+                self._asking[key] = asyncio.create_task(self._ask(key, series))
+        if self._asking:
+            await asyncio.wait(list(self._asking.values()), timeout=GUIDES_WAIT)
+        found = {s["id"]: self._known.get(str(s.get("tvdbId") or s["title"])) for s, _ in wanted}
+        return {series_id: title for series_id, title in found.items() if title}
+
+    async def _ask(self, key: str, series: dict) -> None:
+        try:
+            if found := await from_guides(self._guides, series):
+                self._keep(key, found[0])
+        finally:
+            self._asking.pop(key, None)
+
+    def _keep(self, key: str, title: str) -> None:
+        self._known[key] = title
+        if not self._path:
+            return
+        fresh = self._path.with_suffix(".new")
+        try:
+            fresh.write_text(json.dumps(self._known, ensure_ascii=False), "utf-8")
+            fresh.replace(self._path)
+        except OSError as error:
+            log.warning("The titles could not be kept: %s", type(error).__name__)
 
 
 async def _nothing() -> list:

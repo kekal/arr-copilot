@@ -70,6 +70,7 @@ async def test_magnet(agent, stand, dark):
     await stand.refresh_queue()
     pending = await agent.call("pending_imports")
     assert pending["not_ready"] == 1 and "importing: 1" in pending["hint"]
+    assert "downloading" in next(d["columns"]["State"] for d in pending["table"] if d["download_id"] == grabbed["hash"].upper())
 
 
 async def test_category_from_the_settings_of_the_server(impatient, stand, dark):
@@ -181,8 +182,8 @@ async def test_long_queue_is_read_whole(agent, stand, bebop):
     """Sonarr gives ten records by default and writes one per episode."""
     download_id, _ = await grab(stand, agent, bebop, "whole", 1, range(1, 27))
     assert len([r for r in await stand.queue() if r["downloadId"] == download_id]) == 26
-    waiting = next(d for d in (await agent.call("pending_imports"))["downloads"] if d["download_id"] == download_id)
-    assert waiting["sonarr_guess"]["episodes"] == list(range(1, 27))
+    waiting = next(d for d in (await agent.call("pending_imports"))["table"] if d["download_id"] == download_id)
+    assert waiting["columns"]["In release"] == "S1: 1-26"
     one = await agent.call("pending_imports", download_id=download_id)
     assert len(one["to_import"]) == 26 and one["history"][0]["episodes"] == [
         {"season": 1, "episodes": list(range(1, 27))}
@@ -193,8 +194,9 @@ async def test_pack_leaves_the_queue_in_one_call(agent, stand, dark):
     """Sonarr takes the folder name for the whole season, so there are eight records for three files."""
     download_id, _ = await grab(stand, agent, dark, "PACK", 2, range(1, 4))
     assert len([r for r in await stand.queue() if r["downloadId"] == download_id]) == 8
-    waiting = next(d for d in (await agent.call("pending_imports"))["downloads"] if d["download_id"] == download_id)
-    assert waiting["sonarr_guess"]["episodes"] == list(range(1, 9)) and waiting["reasons"]
+    waiting = next(d for d in (await agent.call("pending_imports"))["table"] if d["download_id"] == download_id)
+    # Not the eight episodes Sonarr supposes, but the three files there are.
+    assert waiting["columns"]["In release"] == "S2: 1-3"
     removed = await agent.call("remove_from_queue", download_ids=[download_id.lower()])
     assert removed["queue"] == {download_id: "the record was removed"}
     assert download_id not in {r.get("downloadId") for r in await stand.queue()}

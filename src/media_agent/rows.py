@@ -68,24 +68,31 @@ def main_files(files: list[dict]) -> list[dict]:
     return [f for f in files if f["size_bytes"] >= usual / 4]
 
 
-def episodes(files: list[dict]) -> tuple[str | None, int]:
-    """The numbers of the episodes by the names of the files, and how many files there are."""
-    names = [PurePosixPath(f["name"]).stem for f in main_files(files)]
+def numbers_of(files: list[dict]) -> dict[str, tuple[int | None, int]]:
+    """The season, if it is written, and the number of the episode by the name of every file; empty when unclear."""
+    files = main_files(files)
+    names = [PurePosixPath(f["name"]).stem for f in files]
     pairs = [SEASON_EPISODE.search(name) for name in names]
     if names and all(pairs):
-        seasons: dict[int, list[int]] = {}
-        for pair in pairs:
-            seasons.setdefault(int(pair[1]), []).append(int(pair[2]))
-        return "; ".join(f"S{s}: {ranges(sorted(set(n)))}" for s, n in sorted(seasons.items())), len(names)
+        return {f["name"]: (int(pair[1]), int(pair[2])) for f, pair in zip(files, pairs, strict=True)}
     numbers = [[int(n) for n in NUMBER.findall(NOISE.sub(" ", name.replace("_", " ")))] for name in names]
     if len(names) > 1 and len({len(row) for row in numbers}) == 1:
         # The number of the episode is the one that differs in every name.
         for column in zip(*numbers, strict=True):
             if len(set(column)) == len(column):
-                return ranges(sorted(column)), len(names)
+                return {f["name"]: (None, n) for f, n in zip(files, column, strict=True)}
     if len(names) == 1 and len(numbers[0]) == 1:
-        return str(numbers[0][0]), 1
-    return None, len(names)
+        return {files[0]["name"]: (None, numbers[0][0])}
+    return {}
+
+
+def episodes(files: list[dict]) -> tuple[str | None, int]:
+    """The numbers of the episodes by the names of the files, and how many files there are."""
+    seasons: dict[int | None, set[int]] = {}
+    for season, number in numbers_of(files).values():
+        seasons.setdefault(season, set()).add(number)
+    found = [(f"S{s}: " if s is not None else "") + ranges(sorted(n)) for s, n in sorted(seasons.items(), key=lambda i: i[0] or 0)]
+    return "; ".join(found) or None, len(main_files(files))
 
 
 def episodes_in_title(title: str) -> tuple[str | None, int]:
