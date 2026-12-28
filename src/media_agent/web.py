@@ -31,6 +31,13 @@ CHALLENGE_MARKERS = (
 # otherwise parallel details pile up in its queue and time out.
 _flaresolverr_lock = asyncio.Lock()
 
+import time
+
+# cf_clearance lives 30 minutes by default; keep a 5 minute margin.
+CLEARANCE_TTL = 25 * 60
+# One clearance per host: cookie + the user agent that solved it.
+_clearance: dict[str, tuple[str, str, float]] = {}  # host -> (cookie_header, user_agent, expires_at)
+
 
 @dataclass(frozen=True)
 class Page:
@@ -43,6 +50,27 @@ def looks_like_challenge(content: bytes) -> bool:
     """Whether the content looks like a challenge page of Cloudflare."""
     text = content[:4096].decode("utf-8", "ignore").lower()
     return any(marker in text for marker in CHALLENGE_MARKERS)
+
+def _cached_clearance(host: str) -> tuple[str, str] | None:
+    """Return (cookie_header, user_agent) if a fresh clearance for `host` is cached."""
+    entry = _clearance.get(host)
+    if not entry:
+        return None
+    cookie, agent, expires = entry
+    if time.monotonic() >= expires:
+        _clearance.pop(host, None)
+        return None
+    return cookie, agent
+
+
+def _store_clearance(host: str, cookie: str, agent: str) -> None:
+    _clearance[host] = (cookie, agent, time.monotonic() + CLEARANCE_TTL)
+    log.info("FlareSolverr: cached clearance for %s (ua=%s...)", host, agent[:40])
+
+
+def _drop_clearance(host: str) -> None:
+    if _clearance.pop(host, None):
+        log.info("FlareSolverr: dropped stale clearance for %s", host)
 
 
 async def flaresolverr_fetch(service: str, url: str) -> "Page | str":
@@ -109,6 +137,17 @@ async def flaresolverr_fetch(service: str, url: str) -> "Page | str":
         content_type=(solution.get("headers") or {}).get("content-type", "text/html"),
     )
     log.info("FlareSolverr: %s solved, status %d, %d bytes", url, page.status, len(page.content))
+
+    # Cache the clearance for this host: cf_clearance + the user agent that solved it.
+    host = origin(url)[1]
+    cookies = solution.get("cookies") or []
+    cookie_header = "; ".join(f"{c['name']}={c['value']}" for c in cookies if c.get("name") and c.get("value"))
+    agent = solution.get("userAgent") or ""
+    if cookie_header and agent:
+        _store_clearance(host, cookie_header, agent)
+    else:
+        log.warning("FlareSolverr: no cookies or user agent for %s, cannot cache", url)
+
     return page
 
 
@@ -188,15 +227,40 @@ class Web:
                 content = b"".join(chunks)
                 content_type = response.headers.get("content-type", "")
 
-                # Cloudflare challenge: pass the request to FlareSolverr and return its HTML as is.
+                # Cloudflare challenge: try cached clearance first, then FlareSolverr.
                 if response.status_code in (403, 503) and looks_like_challenge(content):
                     if not self._flaresolverr:
                         log.warning("Cloudflare challenge for %s, but flaresolverr is not configured", url)
                         return Page(response.status_code, content, content_type)
+
+                    host = origin(url)[1]
+                    cached = _cached_clearance(host)
+                    if cached:
+                        cookie, agent = cached
+                        log.info("Cloudflare challenge for %s, retrying with cached clearance", url)
+                        _drop_clearance(host)
+                        # One retry with the cached cookie and the user agent that solved it.
+                        async with self._client.stream(
+                            "GET", url, timeout=None,
+                            headers={**HEADERS, "User-Agent": agent, "Cookie": cookie},
+                        ) as retry:
+                            if retry.is_redirect:
+                                url = urljoin(url, retry.headers["location"])
+                                continue
+                            chunks2, size2 = [], 0
+                            async for chunk in retry.aiter_bytes():
+                                size2 += len(chunk)
+                                if size2 > MAX_BYTES:
+                                    raise ServiceError("Tracker", "the answer is larger than 10 MB", "Choose another release")
+                                chunks2.append(chunk)
+                            content2 = b"".join(chunks2)
+                            if retry.status_code not in (403, 503) or not looks_like_challenge(content2):
+                                log.info("FlareSolverr: cached clearance worked for %s", url)
+                                return Page(retry.status_code, content2, retry.headers.get("content-type", ""))
+                        log.info("FlareSolverr: cached clearance rejected for %s, re-solving", url)
+
                     log.info("Cloudflare challenge for %s, sending to FlareSolverr", url)
                     return await flaresolverr_fetch(self._flaresolverr, url)
 
-                if response.status_code >= 400:
-                    log.warning("%s answered with code %d", shown(url), response.status_code)
                 return Page(response.status_code, content, content_type)
         raise ServiceError("Tracker", "too many redirects", "Choose another release")
