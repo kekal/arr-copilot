@@ -246,6 +246,77 @@ async def test_separate_tracks_follow_the_video(agent, stand, dark, enabled):
     await stand.sonarr("PUT", "/config/mediamanagement", json=settings)
 
 
+async def test_a_part_first_and_the_rest_later(agent, stand, dark):
+    job_id, _, found = await agent.search(dark, source="jackett", queries=["Portion"])
+    release = {"job_id": job_id, "release_id": topic(found, "Portion")["release_id"]}
+    before = set(await stand.torrents())
+    wrong = await agent.fail("grab_release", **release, only_files=["Portion - 09.mkv"])
+    assert len(wrong["files"]) == 3 and set(await stand.torrents()) == before
+    # The seventh episode has not been downloaded by anybody yet.
+    folder = Path("/data/downloads/Portion")
+    seventh = (folder / "Portion - 07.mkv").read_bytes()
+    (folder / "Portion - 07.mkv").unlink()
+
+    part = await agent.call("grab_release", **release, only_files=["Portion - 06.mkv"])
+    names = [f"Portion/Portion - {n:02d}.mkv" for n in (6, 7, 8)]
+    tracks = [f"Portion/Sound/Portion - {n:02d}.mka" for n in (6, 7, 8)]
+    assert [f["name"] for f in part["files"]] == names[:1] and part["files_off"] == sorted([*names[1:], *tracks[1:]])
+    download = part["hash"]
+    six, seven, eight = await episode_ids(agent, dark, 1, (6, 7, 8))
+
+    async def take(expected):
+        """The tracked release is complete, and Sonarr sees only the files that are on."""
+        one = await agent.call("pending_imports", download_id=download, series_id=dark, season=1)
+        seen = {Path(f["path"]).name: f["path"] for f in one.get("to_import") or []}
+        assert sorted(seen) == expected
+        return seen
+
+    await stand.waiting(download)
+    seen = await take(["Portion - 06.mkv"])
+    base = {"download_id": download, "series_id": dark, "allow_replace": True}
+    item = {"path": seen["Portion - 06.mkv"], "episode_ids": [six]}
+    assert len((await agent.finish_or(await agent.call("import_files", **base, items=[item])))["imported"]) == 1
+
+    # Later the person wants the seventh one too.
+    more = await agent.call("choose_files", hash=download, switch_on=["Portion - 07.mkv"])
+    assert [f["name"] for f in more["files"]] == names[:2] and more["percent"] < 100 and "download_id" in more["hint"]
+    assert download in {d["hash"] for d in (await agent.call("downloads"))["downloads"]}
+    # There is nobody to download from here: put the file in place and let qBittorrent find it.
+    (folder / "Portion - 07.mkv").write_bytes(seventh)
+    await stand.recheck(download)
+    seen = await take(["Portion - 06.mkv", "Portion - 07.mkv"])
+    items = [{"path": seen["Portion - 07.mkv"], "episode_ids": [seven]}]
+    result = await agent.finish_or(await agent.call("import_files", **base, items=items))
+    assert len(result["imported"]) == 1
+
+    # And back: the file leaves the sight of Sonarr but not the disk.
+    less = await agent.call("choose_files", hash=download, switch_off=[names[0]])
+    assert names[0] in less["files_off"] and tracks[0] in less["files_off"]
+    await take(["Portion - 07.mkv"])
+    assert len(list(folder.rglob("Portion - 06.mkv"))) == 1
+    assert "no video would be left" in (await agent.fail("choose_files", hash=download, switch_off=[names[1]]))["error"]
+    await agent.fail("choose_files", hash=download)
+    await agent.fail("choose_files", hash="a" * 40, switch_on=["x.mkv"])
+
+
+async def test_a_magnet_link_is_not_downloaded_in_part(agent, stand, dark):
+    job_id, _, found = await agent.search(dark, source="jackett", queries=[RUSSIAN_DARK])
+    magnet = topic(found, "magnet")["release_id"]
+    failed = await agent.fail("grab_release", job_id=job_id, release_id=magnet, only_files=["m.mkv"])
+    assert "nothing was downloaded" in failed["error"] and "choose_files" in failed["next_step"]
+
+
+async def test_a_part_through_sonarr(agent, stand, dark):
+    """Sonarr adds the torrent itself, the files are switched right after that."""
+    job_id, _, found = await agent.search(dark, season=2)
+    release_id = topic(found, "x264-SLICE")["release_id"]
+    sixth = await episode_ids(agent, dark, 2, [6])
+    part = await agent.call(
+        "grab_release", job_id=job_id, release_id=release_id, episode_ids=sixth, only_files=["slice 06.mkv"]
+    )
+    assert part["status"] == "sent" and len(part["files"]) == 1 and len(part["files_off"]) == 2 and "problem" not in part
+
+
 async def test_unknown_download(agent, stand, dark):
     answer = await agent.call("pending_imports", download_id="A" * 40)
     assert "does not track" in answer["problem"]

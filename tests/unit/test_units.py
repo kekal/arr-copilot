@@ -30,6 +30,7 @@ from media_agent.journal import Journal
 from media_agent.main import Guard
 from media_agent.pages import Descriptions, decode, describe
 from media_agent.rows import episodes, episodes_in_title, height, row, sound_inside, video_format, without_empty
+from media_agent.selection import all_but, find_files, with_tracks
 from media_agent.titles import base, from_releases, looks_like, originals, search_names
 from media_agent.tools.logs import line
 from media_agent.tools.search import EPISODE_SUFFIX, jackett_release, match_series, merge
@@ -289,6 +290,19 @@ def test_row_of_a_release():
 def test_an_empty_column_is_dropped():
     rows = [{"A": "1", "B": "not stated", "C": "not stated"}, {"A": "not stated", "B": "not stated", "C": "2"}]
     assert without_empty(rows) == [{"A": "1", "C": "not stated"}, {"A": "not stated", "C": "2"}]
+
+
+def test_files_of_a_part():
+    names = ["A/01.mkv", "A/010.mkv", "A/02.mkv", "A/Sound/01.rus.mka", "A/Sound/010.mka", "A/subs/02.ass", "A/fonts.zip", "A/subs/all.srt"]
+    assert find_files(names, ["01.mkv", "A/02.mkv"]) == {0, 2} and find_files(["01.mkv"], ["A/01.mkv"]) == {0}
+    # The tracks go with the video, what belongs to no video stays on.
+    assert with_tracks(names, {0}) == {0, 3} and all_but(names, ["01.mkv"]) == {1, 2, 4, 5}
+    assert all_but(names, ["01.mkv", "010.mkv", "02.mkv"]) == set()
+    for wrong in ("03.mkv", "mkv"):
+        with pytest.raises(ServiceError, match="no single file"):
+            find_files(names, [wrong])
+    with pytest.raises(ServiceError, match="no single file"):
+        find_files(["a/01.mkv", "b/01.mkv"], ["01.mkv"])
 
 
 def test_order_of_releases():

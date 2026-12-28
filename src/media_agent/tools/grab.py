@@ -12,8 +12,9 @@ from ..cards import card, cards
 from ..compact import human_size, human_time
 from ..errors import ServiceError
 from ..jobs import Job
+from ..selection import all_but, find_files, kind, with_tracks
 from ..services import Services
-from ..torrent import Torrent, magnet_hash
+from ..torrent import VIDEO, Torrent, magnet_hash
 from .search import READ, Release, Search, get_search, load_torrent, profile_usage
 
 STATES = {
@@ -50,7 +51,8 @@ def register(mcp: MCPServer, services: Services) -> None:
         episode_ids: Annotated[
             list[int] | None,
             Field(
-                description="All real episodes of the release, those already in the library too. Only for a release from Sonarr, required there"
+                description="All real episodes of the release, those already in the library too; with only_files those of the "
+                "chosen files. Only for a release from Sonarr, required there"
             ),
         ] = None,
         quality: Annotated[
@@ -60,12 +62,35 @@ def register(mcp: MCPServer, services: Services) -> None:
         languages: Annotated[
             list[str] | None, Field(description="Only for a release from Sonarr. In English: Russian")
         ] = None,
+        only_files: Annotated[
+            list[str] | None,
+            Field(
+                min_length=1,
+                description="Leave empty to download the whole release, as usual. Only when the person asked for a part: names of "
+                "the video files from release_details. Their separate tracks are added by themselves",
+            ),
+        ] = None,
     ) -> CallToolResult:
         return await services.run(
             ctx,
             "grab_release",
-            lambda job: grab(services, job_id, release_id, episode_ids or [], quality, languages),
+            lambda job: grab(services, job_id, release_id, episode_ids or [], quality, languages, only_files or []),
             key=(job_id, release_id),
+        )
+
+    @tool("choose_files", ToolAnnotations(read_only_hint=False, destructive_hint=False, idempotent_hint=True))
+    async def choose_files(
+        ctx: Context,
+        hash: Annotated[str, Field(description="The hash from downloads")],
+        switch_on: Annotated[
+            list[str] | None, Field(description="Names of files to download, from files_off of downloads with hash")
+        ] = None,
+        switch_off: Annotated[
+            list[str] | None, Field(description="Names of files not to download, from files of downloads with hash")
+        ] = None,
+    ) -> CallToolResult:
+        return await services.run(
+            ctx, "choose_files", lambda job: change_files(services, hash, switch_on or [], switch_off or [])
         )
 
     @tool("downloads", READ)
@@ -114,11 +139,14 @@ async def grab(
     episode_ids: list[int],
     quality: str | None,
     languages: list[str] | None,
+    only_files: list[str],
 ) -> dict:
     found = get_search(services, job_id)
     release = found.pick(release_id)
+    if only_files:
+        await check_files(services, release, only_files)
     if release.source == "jackett":
-        return await grab_jackett(services, release)
+        return await grab_jackett(services, release, only_files)
     if not episode_ids:
         raise ServiceError("Server", "a release from Sonarr needs episode_ids", "Pass all real episodes of the release")
     episodes = await check_episodes(services, found.series_id, episode_ids)
@@ -139,18 +167,21 @@ async def grab(
     }
     try:
         await services.sonarr.grab(body)
-        return answer
     except ServiceError as error:
         # Sonarr remembers found releases for 30 minutes; the release was certainly not downloaded.
         if error.status != 404 or "cache" not in error.reason:
             raise
+    else:
+        return await leave_only(services, release, only_files, answer)
     again, _ = services.jobs.start(
-        "regrab", lambda job: regrab(services, job, found, release, body, answer), (job_id, release_id)
+        "regrab", lambda job: regrab(services, job, found, release, body, answer, only_files), (job_id, release_id)
     )
     return {"job_id": again.id, "hint": "The result is out of date, searching again. Wait through job_status"}
 
 
-async def regrab(services: Services, job: Job, found: Search, old: Release, body: dict, answer: dict) -> dict:
+async def regrab(
+    services: Services, job: Job, found: Search, old: Release, body: dict, answer: dict, only_files: list[str]
+) -> dict:
     job.update("regrab_search")
     for raw in await services.sonarr.releases(services.config.sonarr_search_timeout, **found.target):
         if (raw["indexerId"], raw["guid"]) == (body["indexerId"], body["guid"]):
@@ -170,10 +201,91 @@ async def regrab(services: Services, job: Job, found: Search, old: Release, body
                     changes=changed,
                 )
             await services.sonarr.grab(body)
-            return answer
+            return await leave_only(services, old, only_files, answer)
     raise ServiceError(
         "Sonarr", "the release has disappeared from the search, nothing was downloaded", "Start the search again"
     )
+
+
+async def check_files(services: Services, release: Release, only_files: list[str]) -> None:
+    """Before anything is downloaded: the list of files must be known and have these names."""
+    torrent = await load_torrent(services, release)
+    if torrent is None:
+        raise ServiceError(
+            "Server",
+            "a magnet link does not tell its files before the download, nothing was downloaded",
+            "Offer the person to download it without only_files and to switch off the rest with choose_files as soon as "
+            "downloads with hash shows the files",
+        )
+    release.hash = torrent.hash or release.hash
+    find_files([name for name, _ in torrent.files], only_files)
+
+
+async def leave_only(services: Services, release: Release, only_files: list[str], answer: dict) -> dict:
+    """The release is already in qBittorrent or on its way there, so a failure here must not look like "not downloaded"."""
+    if not only_files:
+        return answer
+    try:
+        for _ in range(30):
+            if release.hash and await services.qbittorrent.find(release.hash):
+                break
+            await asyncio.sleep(0.5)
+        else:
+            raise ServiceError("qBittorrent", "does not show the torrent yet", "")
+        names = [f.name for f in await services.qbittorrent.all_files(release.hash)]
+        await services.qbittorrent.switch_files(release.hash, all_but(names, only_files), False)
+    except ServiceError as error:
+        return answer | {
+            "problem": f"The files were not chosen, the whole release is being downloaded: {error.reason}",
+            "hint": "Tell the person and switch off the rest with choose_files, the hash is in downloads",
+        }
+    return answer | {"hash": release.hash, **await files_fact(services, release.hash)}
+
+
+async def change_files(services: Services, torrent_hash: str, switch_on: list[str], switch_off: list[str]) -> dict:
+    if not switch_on and not switch_off:
+        raise ServiceError("Server", "no files are named", "Pass switch_on or switch_off")
+    if await services.qbittorrent.find(torrent_hash) is None:
+        raise ServiceError("qBittorrent", "has no such torrent", "Take the hash from downloads without parameters")
+    files = await services.qbittorrent.all_files(torrent_hash)
+    if not files:
+        raise ServiceError("qBittorrent", "has not got the list of files yet", "Repeat in a minute")
+    names = [f.name for f in files]
+    on, off = (with_tracks(names, find_files(names, asked)) for asked in (switch_on, switch_off))
+    if on & off:
+        raise ServiceError("Server", "the same file is in switch_on and in switch_off", "Name every file once")
+    left = ({i for i, f in enumerate(files) if f.wanted} - off) | on
+    if not any(kind(names[i], VIDEO) for i in left):
+        raise ServiceError(
+            "Server", "no video would be left in the download", "The person can delete a torrent in qBittorrent"
+        )
+    await services.qbittorrent.switch_files(torrent_hash, on, True)
+    await services.qbittorrent.switch_files(torrent_hash, off, False)
+    more = any(files[i].progress < 1 for i in on)
+    if more:
+        # qBittorrent counts the percent anew only every second or two and says "100" until then.
+        for _ in range(10):
+            torrent = await services.qbittorrent.find(torrent_hash)
+            if torrent is None or torrent.get("progress", 0) < 1:
+                break
+            await asyncio.sleep(0.5)
+    return {
+        **await one_download(services, torrent_hash),
+        "hint": (
+            "The files are being downloaded, the progress is in downloads. Import them with pending_imports and this hash as "
+            "download_id: a release that was already imported does not come back to the list"
+            if more
+            else None
+        ),
+    }
+
+
+async def files_fact(services: Services, torrent_hash: str) -> dict:
+    """The chosen files as usual, and apart from them the names of those that are switched off."""
+    files = await services.qbittorrent.all_files(torrent_hash)
+    summary = Torrent("", tuple((f.name, f.size) for f in files if f.wanted), None).summary()
+    off = [f.name for f in files if not f.wanted]
+    return {**summary, "files": summary["files"] or None, "files_off": sorted(off)}
 
 
 async def check_episodes(services: Services, series_id: int, episode_ids: list[int]) -> list[dict]:
@@ -231,7 +343,7 @@ async def sonarr_category(services: Services) -> str:
     )
 
 
-async def grab_jackett(services: Services, release: Release) -> dict:
+async def grab_jackett(services: Services, release: Release, only_files: list[str]) -> dict:
     category = await sonarr_category(services)
     torrent = await load_torrent(services, release)
     if torrent is not None:
@@ -249,6 +361,7 @@ async def grab_jackett(services: Services, release: Release) -> dict:
             **download_fact(known),
             "category": known.get("category"),
             "hint": "The torrent is already in qBittorrent, nothing was added"
+            + (" and its files were not changed, see choose_files" if only_files else "")
             + (
                 ""
                 if known.get("category") == category
@@ -267,13 +380,15 @@ async def grab_jackett(services: Services, release: Release) -> dict:
             "Set the category in qBittorrent",
             hash=torrent_hash,
         )
-    return {
+    release.hash = torrent_hash
+    answer = {
         "status": "added",
         **download_fact(added),
         "category": category,
         "hint": "The progress is in downloads. The torrent went straight to qBittorrent, so episode_ids, quality and languages "
         "are not kept: name them at the import through pending_imports and import_files",
     }
+    return await leave_only(services, release, only_files, answer)
 
 
 def download_fact(torrent: dict) -> dict:
@@ -309,9 +424,7 @@ async def one_download(services: Services, torrent_hash: str) -> dict:
     torrent = await services.qbittorrent.find(torrent_hash)
     if torrent is None:
         raise ServiceError("qBittorrent", "has no such torrent", "Take the hash from downloads without parameters")
-    files = tuple(await services.qbittorrent.files(torrent_hash))
-    summary = Torrent(torrent["name"], files, None).summary()
-    return {**download_fact(torrent), **summary, "files": summary["files"] or None}
+    return {**download_fact(torrent), **await files_fact(services, torrent_hash)}
 
 
 async def add(

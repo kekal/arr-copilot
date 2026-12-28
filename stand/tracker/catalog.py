@@ -67,6 +67,10 @@ TOPICS = [
         107, "Dark S02E01-E03 1080p WEB-DL x264-PACK", "Dark.S02.PACK",
         episodes("pack {:02d}.mkv", range(1, 4), "pack"), DARK,
     ),
+    Topic(
+        108, "Dark S02E06-E08 1080p WEB-DL x264-SLICE", "Dark.S02.SLICE",
+        episodes("slice {:02d}.mkv", range(6, 9), "slice"), DARK,
+    ),
     # The title names one episode, the release has three: without renaming all files get the name of the release.
     Topic(
         203, "Cowboy Bebop S01E14 1080p WEB-DL x264-FINALE", "Finale", episodes("finale {:02d}.mkv", range(14, 17), "bebop end"),
@@ -101,6 +105,13 @@ TOPICS = [
         + [(f"RUS Sound [Studio E]/signs/Apart - {n:02d} [AVC].signs.ass", 700 + n) for n in (9, 10)]
         + [("RUS Sound [Studio E]/bonus.mka", 6000)],
         "apart", where="jackett",
+    ),
+    # Only a part of these is downloaded at first. Whole pieces: a missing file must not spoil its neighbour.
+    Topic(
+        311, "Portion [E6-8 of 10] [RUS(ext), JAP+Sub] [WEB-DL 1080p]", "Portion",
+        [(f"Portion - {n:02d}.mkv", n * PIECE) for n in range(6, 9)]
+        + [(f"Sound/Portion - {n:02d}.mka", 7000 + n) for n in range(6, 9)] + [("cover.jpg", 500)],
+        "portion", where="jackett",
     ),
 ]  # fmt: skip
 

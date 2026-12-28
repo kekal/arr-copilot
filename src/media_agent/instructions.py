@@ -50,7 +50,8 @@ add_series.
 2. search_start and job_status: the search.
 3. release_details: files and description of every release of the season.
 4. The table of releases for the person. Stop here and wait for the choice.
-5. grab_release: the download. What was downloaded is not in the library yet.
+5. grab_release: the download, always of the whole release. A part of it, through only_files or later through \
+choose_files, only when the person asks for that. What was downloaded is not in the library yet.
 6. downloads: the progress. You will not learn about its end by yourself: suggest coming back to the import later.
 7. pending_imports: what Sonarr has downloaded but could not import by itself. It often does not recognise a release \
 found through Jackett, this is normal.
@@ -255,11 +256,18 @@ TOOLS = {
         "without the choice of the person. What was downloaded is not in the library yet: when the download ends, check "
         "pending_imports."
     ),
+    "choose_files": (
+        "Switches files of a torrent in qBittorrent on or off, for example to download episode 7 later. Call it only when the "
+        "person asked for a part of a release: by default a release is downloaded whole, do not suggest anything else. Take "
+        "the names from downloads with hash: files are downloaded, files_off are not. Separate tracks follow their video. "
+        "Nothing is deleted: qBittorrent only moves a switched-off file into a hidden subfolder, and Sonarr does not see it "
+        "there."
+    ),
     "downloads": (
         READ_GUIDE
         + "Shows the progress of series downloads in qBittorrent. A finished download stays here after the import too: it is "
         "being seeded. Whether it waits for an import is shown by pending_imports. A release with a magnet link shows its "
-        "files only here, with hash: right after grab_release compare them with the table and tell the person about a "
+        "files only here, with hash, and files_off are those switched off: right after grab_release compare them with the table and tell the person about a "
         "difference."
     ),
     "pending_imports": (

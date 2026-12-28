@@ -129,6 +129,15 @@ class Stand:
     async def disk_changes(self, name: str) -> list:
         return (await self.docker.get(f"/containers/{self.container(name)}/changes")).json() or []
 
+    async def recheck(self, torrent_hash: str) -> None:
+        await self.http.post(f"{QBITTORRENT}/api/v2/torrents/recheck", data={"hashes": torrent_hash})
+        await asyncio.sleep(1)
+
+        async def complete():
+            return (await self.torrents())[torrent_hash]["progress"] == 1
+
+        await until(complete, 30)
+
     # First set-up
 
     async def set_up(self) -> None:

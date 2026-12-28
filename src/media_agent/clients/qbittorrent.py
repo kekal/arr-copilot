@@ -4,6 +4,7 @@ import asyncio
 import logging
 import time
 from collections.abc import Callable
+from dataclasses import dataclass
 from typing import Any
 
 import qbittorrentapi
@@ -12,6 +13,18 @@ from ..errors import ServiceError
 
 log = logging.getLogger(__name__)
 NAME = "qBittorrent"
+
+
+# Old versions keep switched-off files in this subfolder and show it in the name.
+UNWANTED = ".unwanted"
+
+
+@dataclass(frozen=True)
+class File:
+    name: str
+    size: int
+    wanted: bool
+    progress: float
 
 
 class QbittorrentClient:
@@ -66,8 +79,38 @@ class QbittorrentClient:
 
     async def files(self, torrent_hash: str) -> list[tuple[str, int]]:
         """Paths inside the torrent and sizes, without the files the owner did not select."""
+        return [(f.name, f.size) for f in await self.all_files(torrent_hash) if f.wanted]
+
+    async def all_files(self, torrent_hash: str) -> list[File]:
+        """Every file in the order of the torrent; empty while a magnet link has not got its list."""
         found = await self._call(self._client.torrents_files, torrent_hash=torrent_hash.lower(), SIMPLE_RESPONSES=True)
-        return [(f["name"], f["size"]) for f in found if f.get("priority") != 0]
+        return [
+            File(
+                "/".join(part for part in f["name"].split("/") if part != UNWANTED),
+                f["size"],
+                f.get("priority") != 0,
+                f.get("progress") or 0,
+            )
+            for f in found
+        ]
+
+    async def switch_files(self, torrent_hash: str, positions: set[int], wanted: bool) -> None:
+        """Download these files or not. Nothing is deleted from the disk."""
+        if not positions:
+            return
+        await self._call(
+            self._client.torrents_file_priority,
+            torrent_hash=torrent_hash.lower(),
+            file_ids=sorted(positions),
+            priority=1 if wanted else 0,
+        )
+        # The answer has no result, so look at the files themselves.
+        for _ in range(10):
+            files = await self.all_files(torrent_hash)
+            if all(files[i].wanted == wanted for i in positions):
+                return
+            await asyncio.sleep(0.5)
+        raise ServiceError(NAME, "did not switch the files", "Look at the log of qBittorrent and repeat")
 
     async def log_records(self) -> list[dict]:
         return await self._call(self._client.log_main, SIMPLE_RESPONSES=True)

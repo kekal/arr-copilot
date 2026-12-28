@@ -10,7 +10,7 @@ import httpx
 
 from stand import AGENT, RUSSIAN_DARK, TOKEN
 
-CHANGING = {"add_series", "grab_release", "import_files", "remove_from_queue", "update_sonarr_settings", "set_site_cookie"}
+CHANGING = {"add_series", "grab_release", "import_files", "remove_from_queue", "update_sonarr_settings", "set_site_cookie", "choose_files"}
 
 
 async def test_access(stand):
@@ -55,7 +55,7 @@ async def test_texts_and_hints_for_the_agent(agent, stand):
         text = (await client.call_tool("guide")).content[0].text
         assert "Do not trust the numbers" in text and "Limits" in text and text.endswith("reread this answer.")
         tools = {t.name: t for t in (await client.list_tools()).tools}
-    assert len(tools) == 16
+    assert len(tools) == 17
     # Clients cut long texts without a warning.
     assert all(len(t.description) <= 2000 for t in tools.values())
     first = {"series_overview", "wanted", "search_start", "pending_imports", "downloads", "sonarr_settings"}
