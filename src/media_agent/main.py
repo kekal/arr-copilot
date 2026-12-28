@@ -53,6 +53,8 @@ class Guard:
                 return
             given = dict(scope["headers"]).get(b"authorization", b"")
             if not hmac.compare_digest(given, self._expected):
+                sender = (scope.get("client") or ("unknown",))[0]
+                log.warning("Rejected a request from %s: %s access key", sender, "wrong" if given else "no")
                 response = PlainTextResponse("Unauthorized", 401, {"WWW-Authenticate": "Bearer"})
                 await response(scope, receive, send)
                 return

@@ -25,6 +25,7 @@ from media_agent.errors import ServiceError
 from media_agent.facts import comment_pages, page_key
 from media_agent.jobs import Jobs
 from media_agent.journal import Journal
+from media_agent.main import Guard
 from media_agent.pages import decode, describe
 from media_agent.rows import episodes, episodes_in_title, height, row, sound_inside, video_format
 from media_agent.titles import base, from_releases, originals, search_names
@@ -32,7 +33,7 @@ from media_agent.tools.logs import line
 from media_agent.tools.search import EPISODE_SUFFIX, jackett_release, match_series, merge
 from media_agent.tools.settings import difference
 from media_agent.torrent import Torrent, TorrentError, magnet_hash, parse_torrent
-from media_agent.web import Page, Web
+from media_agent.web import Page, Web, shown
 
 # "Dark" in Russian.
 RUSSIAN_DARK = "\u0422\u044c\u043c\u0430"
@@ -389,6 +390,39 @@ async def test_web_limits(monkeypatch):
             await web.fetch(f"http://t.example/{path}", 5)
     with pytest.raises(ServiceError):
         await web.fetch("http://192.168.1.1/x", 5)
+
+
+async def test_failures_of_pages_get_to_the_log_without_keys(caplog, monkeypatch):
+    async def public(host):
+        return False
+
+    def handler(request):
+        if request.url.path == "/down":
+            raise httpx.ConnectError("no")
+        return httpx.Response(404)
+
+    key = "0123456789abcdef" * 2
+    assert shown(f"https://t.example/{key}/viewtopic.php?t=12&passkey={key}") == "t.example/***/viewtopic.php?t=12"
+    monkeypatch.setattr(web_module, "is_internal", public)
+    web = Web("http://10.0.0.5:9117", ())
+    web._client = httpx.AsyncClient(transport=httpx.MockTransport(handler))
+    assert (await web.fetch(f"http://t.example/dl?id=7&rsskey={key}", 5)).status == 404
+    with pytest.raises(ServiceError):
+        await web.fetch("http://t.example/down", 5)
+    assert caplog.messages[-2:] == ["t.example/dl?id=7 answered with code 404", "t.example/down is unavailable: ConnectError"]
+
+
+async def test_requests_without_the_access_key_get_to_the_log(caplog):
+    async def app(scope, receive, send):
+        raise AssertionError("not reached")
+
+    transport = httpx.ASGITransport(Guard(app, "right-token", ()), client=("10.0.0.9", 1))
+    async with httpx.AsyncClient(transport=transport, base_url="http://10.0.0.2:8765") as client:
+        assert (await client.post("/mcp")).status_code == 401
+        assert (await client.post("/mcp", headers={"Authorization": "Bearer guessed-token"})).status_code == 401
+    rejected = [m for m in caplog.messages if m.startswith("Rejected")]
+    assert rejected == [f"Rejected a request from 10.0.0.9: {what} access key" for what in ("no", "wrong")]
+    assert "token" not in " ".join(rejected)
 
 
 async def test_internal_addresses():

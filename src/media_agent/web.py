@@ -2,10 +2,12 @@
 
 import asyncio
 import ipaddress
+import logging
+import re
 import socket
 from dataclasses import dataclass
 from urllib.parse import urljoin, urlsplit
-import logging
+
 import httpx
 
 from .errors import ServiceError
@@ -15,7 +17,7 @@ log = logging.getLogger(__name__)
 MAX_BYTES = 10 * 1024 * 1024
 MAX_REDIRECTS = 5
 HEADERS = {"User-Agent": "Mozilla/5.0 (compatible)", "Accept-Language": "ru,en;q=0.8"}
-FLARESOLVERR_TIMEOUT = 60000  # milliseconds, maxTimeout of FlareSolverr
+FLARESOLVERR_TIMEOUT = 120000  # milliseconds, maxTimeout of FlareSolverr
 CHALLENGE_MARKERS = (
     "just a moment",
     "checking your browser",
@@ -115,6 +117,14 @@ def origin(url: str) -> tuple[str, str, int | None]:
     return parts.scheme, (parts.hostname or "").lower(), parts.port or {"http": 80, "https": 443}.get(parts.scheme)
 
 
+def shown(url: str) -> str:
+    """The address for the log. Links to .torrent files carry personal keys, so of the query only page numbers stay."""
+    parts = urlsplit(url)
+    path = re.sub(r"(?<=/)[0-9a-fA-F]{32}(?=/|$)", "***", parts.path)
+    numbers = re.findall(r"(?:^|&)((?:t|id)=\d+)(?=&|$)", parts.query)
+    return f"{parts.hostname}{path}{'?' + '&'.join(numbers) if numbers else ''}"
+
+
 async def is_internal(host: str) -> bool:
     """Whether the name leads to anything but a public address."""
     try:
@@ -141,8 +151,10 @@ class Web:
             async with asyncio.timeout(timeout):
                 return await self._fetch(url)
         except TimeoutError:
+            log.warning("%s did not answer in %.0f s", shown(url), timeout)
             raise ServiceError("Tracker", f"did not answer in {timeout:.0f} s", "Repeat later") from None
         except (httpx.HTTPError, httpx.InvalidURL) as error:
+            log.warning("%s is unavailable: %s", shown(url), type(error).__name__)
             raise ServiceError(
                 "Tracker", f"the page is unavailable ({type(error).__name__})", "Repeat later"
             ) from error
@@ -157,6 +169,7 @@ class Web:
             # The first address comes from the search itself and may be on a service host.
             allowed = target == self._trusted or (hop == 0 and host in self._service_hosts)
             if not allowed and await is_internal(host):
+                log.warning("Refused to open %s: it leads into the internal network", shown(url))
                 raise ServiceError(
                     "Tracker",
                     "the address leads into the internal network, the request was refused",
@@ -183,5 +196,7 @@ class Web:
                     log.info("Cloudflare challenge for %s, sending to FlareSolverr", url)
                     return await flaresolverr_fetch(self._flaresolverr, url)
 
+                if response.status_code >= 400:
+                    log.warning("%s answered with code %d", shown(url), response.status_code)
                 return Page(response.status_code, content, content_type)
         raise ServiceError("Tracker", "too many redirects", "Choose another release")
