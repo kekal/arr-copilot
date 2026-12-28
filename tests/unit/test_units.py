@@ -17,7 +17,7 @@ from media_agent import jobs as jobs_module
 from media_agent import web as web_module
 from media_agent.cards import card, ranges
 from media_agent.clients.guides import Site
-from media_agent.clients.jackett import JackettClient
+from media_agent.clients.jackett import JackettClient, short_error
 from media_agent.clients.sonarr import missing
 from media_agent.compact import RedactingFormatter, Redactor, clean, human_size, human_time
 from media_agent.config import Config, ConfigError, is_local
@@ -402,6 +402,14 @@ def test_jackett_link_from_sonarr():
         "http://172.17.0.1:9117/base/dl/x/?jackett_apikey=k&path=p"
     )
     assert client.local_link("http://other/dl/1.torrent") == "http://other/dl/1.torrent"
+
+
+def test_errors_of_trackers_are_short():
+    login = 'Jackett.Common.IndexerException: Exception (site): Login failed: Selector "a[href="x"]" didn\'t match'
+    assert short_error(login) == "Login failed"
+    slow = "Jackett.Common.IndexerException: Exception (site): A task was canceled."
+    assert short_error(slow) == "did not answer in time"
+    assert short_error("Something else: code 500") == "Something else: code 500"
 
 
 async def test_jobs():

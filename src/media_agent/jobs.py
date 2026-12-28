@@ -28,6 +28,8 @@ class Job:
     id: str = field(default_factory=lambda: secrets.token_hex(4))
     stage: str = "running"
     state: str = "running"
+    # What the job works on and what it has so far: the person sees the answer of job_status as it is.
+    details: dict[str, Any] = field(default_factory=dict)
     counters: dict[str, int] = field(default_factory=dict)
     warnings: list[str] = field(default_factory=list)
     hint: str = ""
@@ -90,6 +92,7 @@ class Job:
             "stage": self.stage,
             "message": self.message(),
             "elapsed_seconds": int(self.elapsed),
+            **self.details,
             "counters": self.counters,
             "warnings": self.warnings,
         }

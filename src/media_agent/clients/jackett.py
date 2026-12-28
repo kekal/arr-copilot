@@ -2,6 +2,7 @@
 
 import asyncio
 import logging
+import re
 from typing import Any
 from urllib.parse import parse_qs, quote, urlsplit
 from xml.etree import ElementTree
@@ -13,6 +14,9 @@ from ..errors import ServiceError
 
 log = logging.getLogger(__name__)
 NAME = "Jackett"
+# "Jackett.Common.IndexerException: Exception (site): Login failed: Selector ... didn't match"
+EXCEPTION = re.compile(r"^(?:[\w.]*Exception(?: \([^)]*\))?: )+")
+SELECTOR = re.compile(r":? *Selector \".*didn't match.*$")
 
 
 class JackettClient:
@@ -119,7 +123,9 @@ class JackettClient:
         try:
             data = response.json()
             errors = [item["Error"].splitlines()[0] for item in data["Indexers"] if item.get("Error")]
-            return data["Results"], errors[0][:200] if errors else None
+            if errors:
+                log.warning("Jackett, tracker %s: %s", tracker, errors[0])
+            return data["Results"], short_error(errors[0]) if errors else None
         except (ValueError, KeyError, TypeError) as error:
             raise ServiceError(
                 NAME, "returned an answer that makes no sense", "Check the tracker in Jackett"
@@ -132,6 +138,13 @@ class JackettClient:
             path = parts.path[parts.path.index("/dl/") :]
             return f"{self._url}{path}?{parts.query}"
         return url
+
+
+def short_error(text: str) -> str:
+    """The reason without the names of classes; the whole text is in the log."""
+    text = SELECTOR.sub("", EXCEPTION.sub("", text)).strip() or text
+    # This is how Jackett reports its own limit of 100 seconds.
+    return "did not answer in time" if text == "A task was canceled." else text[:200]
 
 
 def parse_xml(response: httpx.Response) -> ElementTree.Element:

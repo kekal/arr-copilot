@@ -26,6 +26,10 @@ async def test_empty_sonarr_starts_jackett(agent, stand, dark):
     assert done["hint"].startswith("Sonarr found nothing")
     # The other tracker does not answer; it does not stop the search.
     assert len(done["warnings"]) == 1 and done["warnings"][0].startswith("Tracker B: ")
+    assert "Exception" not in done["warnings"][0]
+    # The person sees what was asked and who has answered.
+    assert done["series"] == "Dark" and done["season"] == 1 and RUSSIAN_DARK in done["searched_titles"]
+    assert list(done["answered"].values()) == [9] and "waiting_for" not in done
     # The suffix would reach trackers as parameters they do not understand.
     assert all("S02E05" not in q and "season" not in q for q in await site_queries(stand))
     # TV first and newest first, the rest at the end.
@@ -56,6 +60,9 @@ async def test_slow_tracker_is_dropped(impatient, stand, dark):
     started = await impatient.call(
         "search_start", series_id=dark, season=1, source="jackett", queries=["dark 77"], trackers=["standtracker"]
     )
+    await asyncio.sleep(1)
+    running = await impatient.call("job_status", job_id=started["job_id"])
+    assert running["waiting_for"] == ["Tracker A"] and running["searched_titles"] == ["Dark"]
     failed = await impatient.finish(started, failed=True)
     assert "did not answer in 4 s" in failed["error"]
 
@@ -111,7 +118,7 @@ COLUMNS = ["Series", "Have", "Aired", "Missing"]
 async def test_the_original_title_is_always_searched(agent, stand, dark):
     """A translation made up by the agent finds nothing by itself."""
     _, done, releases = await agent.search(dark, source="jackett", queries=["Some made up translation"])
-    assert "Dark" in done["result"]["searched_titles"] and len(releases) >= 9
+    assert "Dark" in done["searched_titles"] and len(releases) >= 9
     # Here the trackers write only the translation, so the guide has to tell that it belongs to this series.
     assert done["result"]["translated_titles"] == {"from_guides": [RUSSIAN_DARK]}
     # A release found by Sonarr has both titles, and no guide is needed.

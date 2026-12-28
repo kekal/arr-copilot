@@ -25,6 +25,10 @@ CHALLENGE_MARKERS = (
     "h-captcha",
 )
 
+# FlareSolverr has one browser and handles one request at a time: serialise the calls,
+# otherwise parallel details pile up in its queue and time out.
+_flaresolverr_lock = asyncio.Lock()
+
 
 @dataclass(frozen=True)
 class Page:
@@ -49,11 +53,14 @@ async def flaresolverr_fetch(service: str, url: str) -> "Page | str":
     payload = {"cmd": "request.get", "url": url, "maxTimeout": FLARESOLVERR_TIMEOUT}
     log.info("FlareSolverr: asking %s for %s", endpoint, url)
     try:
-        async with asyncio.timeout(FLARESOLVERR_TIMEOUT / 1000 + 10):
-            async with httpx.AsyncClient() as client:
-                response = await client.post(
-                    endpoint, json=payload, headers={"Content-Type": "application/json"}
-                )
+        # httpx has its own 5 s timeout by default and it fires before the outer asyncio.timeout.
+        http_timeout = FLARESOLVERR_TIMEOUT / 1000 + 15
+        async with asyncio.timeout(FLARESOLVERR_TIMEOUT / 1000 + 20):
+            async with _flaresolverr_lock:
+                async with httpx.AsyncClient(timeout=http_timeout) as client:
+                    response = await client.post(
+                        endpoint, json=payload, headers={"Content-Type": "application/json"}
+                    )
     except (httpx.HTTPError, TimeoutError) as error:
         log.warning("FlareSolverr request failed: %s: %s", type(error).__name__, error)
         raise ServiceError(

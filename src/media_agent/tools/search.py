@@ -414,6 +414,7 @@ async def search(
     series = await services.sonarr.series_by_id(series_id)
     previous = await facts.previous_sources(services, series_id)
     result = Search(series_id, season)
+    job.details = {"series": series["title"], "season": season}
     if source != "jackett":
         job.update("sonarr_search")
         try:
@@ -432,6 +433,7 @@ async def search(
             job.hint = "Sonarr found nothing, start a search with source=jackett"
     if source == "jackett" or (source == "auto" and not result.releases):
         result.searched = search_names(names, series)
+        job.details["searched_titles"] = result.searched
         found = await jackett_search(services, job, tuple(result.searched), trackers)
         for release in found:
             result.add(release)
@@ -501,11 +503,15 @@ async def jackett_search(
         raise ServiceError("Jackett", "has no trackers set up for the search", "The owner adds trackers in Jackett")
     unique: dict[str, Release] = {}
     failed = done = 0
+    answered: dict[str, int] = {}
+    waiting = [t["name"] for t in trackers]
+    job.details |= {"answered": answered, "waiting_for": waiting}
     job.update(trackers_done=0, trackers_total=len(trackers), found=0)
     gate = asyncio.Semaphore(PARALLEL_TRACKERS)
 
     async def one(tracker: dict) -> None:
         nonlocal failed, done
+        own: set[int] = set()
         async with gate:
             timeout = services.config.jackett_tracker_timeout
             try:
@@ -515,13 +521,18 @@ async def jackett_search(
                         if problem:
                             raise ServiceError("Jackett", problem)
                         for raw in rows:
-                            merge(unique, jackett_release(raw))
+                            own.add(id(merge(unique, jackett_release(raw))))
+                answered[tracker["name"]] = len(own)
             except TimeoutError:
                 failed += 1
                 job.warnings.append(f"{tracker['name']}: did not answer in {timeout:.0f} s")
             except ServiceError as error:
                 failed += 1
                 job.warnings.append(f"{tracker['name']}: {error.reason}")
+            if own:
+                # A tracker that failed at the second title has still given something.
+                answered[tracker["name"]] = len(own)
+            waiting.remove(tracker["name"])
             done += 1
             job.update(trackers_done=done, found=len(set(map(id, unique.values()))))
 
@@ -539,13 +550,14 @@ async def jackett_search(
     return releases
 
 
-def merge(unique: dict[str, Release], release: Release) -> None:
-    """Only the same hash or the same page is a repeat; similar titles are not."""
+def merge(unique: dict[str, Release], release: Release) -> Release:
+    """Only the same hash or the same page is a repeat; similar titles are not. Returns the one that stays."""
     keys = [f"hash:{release.hash}"] if release.hash else []
     keys += [f"page:{facts.page_key(release.page)}"] if release.page else []
     known = next((unique[key] for key in keys if key in unique), release)
     for key in keys or [f"object:{id(release)}"]:
         unique.setdefault(key, known)
+    return known
 
 
 def jackett_release(raw: dict) -> Release:
@@ -582,7 +594,6 @@ def status(job: Job, offset: int, limit: int) -> dict:
         result["result"] = {
             "total": len(releases),
             "offset": offset,
-            "searched_titles": job.result.searched,
             "translated_titles": job.result.translated,
             "releases": [r.fact() for r in page],
         }

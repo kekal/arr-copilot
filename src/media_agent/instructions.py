@@ -224,7 +224,8 @@ TOOLS = {
     ),
     "job_status": (
         "Waits for changes in a background job, a search or any long command, and returns the progress or the result. Call "
-        "it with wait_seconds=40 and tell the person how a long search is going. The result is not filtered: dropping other "
+        "it with wait_seconds=40 and tell the person how a long search is going: searched_titles is what the trackers were "
+        "asked for, answered is how many releases each one gave. The result is not filtered: dropping other "
         'series, other seasons and the rest is your job. Rejections of Sonarr like "already have the episode", "Unknown '
         'Series" or "larger than maximum allowed" do not make a release unsuitable. Trackers in warnings did not answer: '
         "name them to the person in one line."
