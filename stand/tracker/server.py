@@ -226,7 +226,7 @@ class Handler(BaseHTTPRequestHandler):
             return self.send("gone", status=404)
         if topic.page == "redirect":
             return self.send("", status=302, headers=[("Location", "http://127.0.0.1:8000/topic/301")])
-        if topic.page == "login":
+        if topic.page == "login" and "session=stand-session-1" not in self.headers.get("Cookie", ""):
             return self.send('<html><body>Login <form><input type="password"></form></body></html>')
         if topic.page == "robots":
             return self.send("<html><title>Just a moment...</title><body></body></html>", status=403)

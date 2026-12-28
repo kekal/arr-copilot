@@ -10,6 +10,7 @@ from urllib.parse import urljoin, urlsplit
 
 import httpx
 
+from .cookies import Cookies
 from .errors import ServiceError
 
 log = logging.getLogger(__name__)
@@ -174,9 +175,11 @@ async def is_internal(host: str) -> bool:
 
 
 class Web:
-    def __init__(self, trusted: str, service_urls: tuple[str, ...], flaresolverr: str = ""):
+    def __init__(self, trusted: str, service_urls: tuple[str, ...], flaresolverr: str = "",
+                 cookies: Cookies | None = None):
         """`trusted` is the Jackett address: the only internal target allowed for a redirect."""
         self._flaresolverr = flaresolverr
+        self._cookies = cookies
         self._trusted = origin(trusted)
         self._service_hosts = {origin(url)[1] for url in service_urls}
         self._client = httpx.AsyncClient(follow_redirects=False, headers=HEADERS)
@@ -214,7 +217,9 @@ class Web:
                     "the address leads into the internal network, the request was refused",
                     "Choose another release",
                 )
-            async with self._client.stream("GET", url, timeout=None) as response:
+            # Chosen anew after every redirect: a cookie never goes to another site.
+            login = self._cookies.header(url) if self._cookies else {}
+            async with self._client.stream("GET", url, timeout=None, headers=login) as response:
                 if response.is_redirect:
                     url = urljoin(url, response.headers["location"])
                     continue

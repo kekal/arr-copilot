@@ -10,7 +10,7 @@ import httpx
 
 from stand import AGENT, RUSSIAN_DARK, TOKEN
 
-CHANGING = {"add_series", "grab_release", "import_files", "remove_from_queue", "update_sonarr_settings"}
+CHANGING = {"add_series", "grab_release", "import_files", "remove_from_queue", "update_sonarr_settings", "set_site_cookie"}
 
 
 async def test_access(stand):
@@ -55,7 +55,7 @@ async def test_texts_and_hints_for_the_agent(agent, stand):
         text = (await client.call_tool("guide")).content[0].text
         assert "Do not trust the numbers" in text and "Limits" in text and text.endswith("reread this answer.")
         tools = {t.name: t for t in (await client.list_tools()).tools}
-    assert len(tools) == 15
+    assert len(tools) == 16
     # Clients cut long texts without a warning.
     assert all(len(t.description) <= 2000 for t in tools.values())
     first = {"series_overview", "wanted", "search_start", "pending_imports", "downloads", "sonarr_settings"}
@@ -70,7 +70,9 @@ async def test_texts_and_hints_for_the_agent(agent, stand):
 async def test_the_container_is_locked_down(stand):
     info = (await stand.docker.get(f"/containers/{stand.container('media-agent')}/json")).json()
     assert info["Config"]["User"] == "10001:10001"
-    assert info["HostConfig"]["ReadonlyRootfs"] and not info["Mounts"]
+    assert info["HostConfig"]["ReadonlyRootfs"]
+    # The only place to write to is for the cookies of sites.
+    assert [m["Destination"] for m in info["Mounts"]] == ["/state"]
 
 
 async def test_restart_forgets_jobs_but_not_the_client(agent, stand, dark):
@@ -81,6 +83,20 @@ async def test_restart_forgets_jobs_but_not_the_client(agent, stand, dark):
         lost = await client.call_tool("job_status", {"job_id": job_id})
         assert lost.is_error and "The job is not found" in lost.content[0].text
         assert not (await client.call_tool("series_overview", {"series_id": dark})).is_error
+
+
+async def test_a_cookie_survives_a_restart(agent, stand, dark):
+    site = "http://172.17.0.1:18000"
+    await agent.call("set_site_cookie", site=site, cookie="session=stand-session-1")
+    await stand.restart("media-agent")
+    job_id, _, found = await agent.search(dark, source="jackett", queries=[RUSSIAN_DARK])
+    closed = next(r["release_id"] for r in found if "closed" in r["title"])
+    details = await agent.call("release_details", job_id=job_id, release_ids=[closed])
+    assert "Released: 2017" in details["releases"][0]["description"]
+    await agent.call("set_site_cookie", site=site, cookie="")
+
+
+async def test_nothing_else_is_written(stand):
     assert await stand.disk_changes("media-agent") == []
 
 

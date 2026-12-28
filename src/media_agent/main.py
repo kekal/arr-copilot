@@ -26,7 +26,7 @@ from .config import Config, ConfigError, host_name, is_local
 from .journal import Journal
 from .pages import cut
 from .services import Services
-from .tools import grab, imports, logs, search, settings
+from .tools import grab, imports, logs, search, settings, sites
 
 log = logging.getLogger(__name__)
 SHUTDOWN_SECONDS = 5
@@ -66,11 +66,14 @@ class LoggingServer(MCPServer):
 
     async def call_tool(self, name: str, arguments: dict[str, Any], context: Context | None = None) -> Any:
         started = time.monotonic()
-        asked = one_line(json.dumps(arguments, ensure_ascii=False))
+        hidden = {**arguments, "cookie": "***"} if "cookie" in arguments else arguments
+        asked = one_line(json.dumps(hidden, ensure_ascii=False))
         try:
             result = await super().call_tool(name, arguments, context)
         except Exception as error:
-            log.warning("%s %s -> rejected: %s", name, asked, one_line(str(error)))
+            # The text of the error repeats the arguments.
+            reason = type(error).__name__ if hidden is not arguments else one_line(str(error))
+            log.warning("%s %s -> rejected: %s", name, asked, reason)
             raise
         text = "".join(getattr(part, "text", "") for part in getattr(result, "content", []))
         failed = getattr(result, "is_error", False)
@@ -103,7 +106,7 @@ def build_extension(url: str) -> bytes:
 
 def create_app(services: Services) -> ASGIApp:
     mcp = LoggingServer("media-agent", instructions=instructions.SERVER, log_level=None)
-    for module in (search, grab, imports, settings, logs):
+    for module in (search, grab, imports, settings, logs, sites):
         module.register(mcp, services)
 
     @mcp.custom_route("/health", methods=["GET"])

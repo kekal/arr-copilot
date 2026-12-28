@@ -9,6 +9,8 @@ services:
     restart: unless-stopped
     read_only: true
     tmpfs: [/tmp]
+    # Only the cookies of sites, see set_site_cookie.
+    volumes: ["state:/state"]
     cap_drop: [ALL]
     security_opt: ["no-new-privileges:true"]
     ports:
@@ -30,3 +32,7 @@ services:
       JACKETT_TRACKER_TIMEOUT: ${JACKETT_TRACKER_TIMEOUT:-120}
       TITLE_GUIDES: ${TITLE_GUIDES:-on}
       LOG_LEVEL: ${LOG_LEVEL:-INFO}
+      STATE_FOLDER: /state
+
+volumes:
+  state:

@@ -16,6 +16,7 @@ from ..cards import card, cards
 from ..compact import human_size
 from ..errors import ServiceError
 from ..jobs import MAX_WAIT, Job
+from ..pages import LOGIN_ERROR
 from ..rows import row
 from ..services import Services, reporter
 from ..titles import base, from_guides, from_releases, known_titles, search_names, simple
@@ -699,4 +700,7 @@ async def page_description(services: Services, address: str | None, full_text: b
         return {"description": await services.descriptions.read(address, timeout, full_text)}
     except ServiceError as error:
         # The owner can open what the server cannot.
-        return {"description_error": error.reason, "next_step": error.next_step, "page": address}
+        step = error.next_step
+        if error.reason == LOGIN_ERROR and services.cookies.header(address):
+            step = "The server has a cookie of this site, but it does not work or is out of date. " + step
+        return {"description_error": error.reason, "next_step": step, "page": address}

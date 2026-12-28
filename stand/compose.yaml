@@ -95,4 +95,5 @@ services:
     command: pytest -p no:cacheprovider
 
 volumes:
+  state:
   data:

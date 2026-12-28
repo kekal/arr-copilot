@@ -7,6 +7,7 @@ from collections.abc import Awaitable, Callable
 
 from selectolax.lexbor import LexborHTMLParser
 
+from .cookies import site_of
 from .errors import ServiceError
 from .web import Page
 
@@ -20,6 +21,15 @@ CHARSET = re.compile(rb"(?i)<meta[^>]+charset=[\"']?([\w-]+)")
 BLOCKS = "p, div, br, li, tr, td, th, h1, h2, h3, h4, h5, h6, dt, dd, pre, hr"
 ROBOT_CHECK = re.compile(
     r"(?i)just a moment|checking your browser|ddos-guard|cf-challenge|g-recaptcha|h-captcha|cf-turnstile"
+)
+
+
+# Some sites answer a guest "there is no such topic" and only offer to log in.
+LOGIN = re.compile(r"(?i)type=[\"']?password|href=[\"']?[^\"' >]*login")
+LOGIN_ERROR = "the page asks for a login"
+LOGIN_STEP = (
+    "Rely on the title and the files. The person can give the server a cookie of this site, see set_site_cookie: "
+    "suggest it once in a conversation"
 )
 
 
@@ -66,12 +76,12 @@ def describe(page: Page, full_text: bool = True) -> str:
                 "the page is protected from robots",
                 "Repeating will not help. Rely on the title, the files and separate_tracks if there are any, and give the person the link page",
             )
-        raise ServiceError("Tracker", "the page asks for a login", "Rely on the title and the files")
+        raise ServiceError("Tracker", LOGIN_ERROR, LOGIN_STEP)
     if page.status >= 400:
         raise ServiceError("Tracker", f"the page answered with code {page.status}", "Rely on the title and the files")
     text, is_post = page_text(html)
-    if not is_post and len(text) < 500 and re.search(r"(?i)type=[\"']?password", html):
-        raise ServiceError("Tracker", "the page asks for a login", "Rely on the title and the files")
+    if not is_post and len(text) < 500 and LOGIN.search(html):
+        raise ServiceError("Tracker", LOGIN_ERROR, LOGIN_STEP)
     if not text:
         raise ServiceError("Tracker", "the page has no text", "Rely on the title and the files")
     return cut(text, FULL_TEXT if full_text else SHORT_TEXT)
@@ -84,6 +94,10 @@ class Descriptions:
         self._fetch = fetch
         self._known: dict[str, tuple[float, str]] = {}
         self._locks: dict[str, asyncio.Lock] = {}
+
+    def forget(self, site: str) -> None:
+        for address in [a for a in self._known if site_of(a) == site]:
+            del self._known[address]
 
     async def read(self, address: str, timeout: float, full_text: bool) -> str:
         # Two commands at the same time also ask for a page once.

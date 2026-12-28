@@ -235,6 +235,25 @@ async def test_details_survive_every_bad_page(agent, stand, dark):
     assert "robots" in robot["description_error"] and robot["page"] and "will not help" in robot["next_step"]
 
 
+async def test_a_cookie_opens_a_page_behind_a_login(agent, stand, dark):
+    job_id, _, found = await agent.search(dark, source="jackett", queries=[RUSSIAN_DARK])
+    release_id = topic(found, "closed")["release_id"]
+
+    async def details():
+        return (await agent.call("release_details", job_id=job_id, release_ids=[release_id]))["releases"][0]
+
+    closed = await details()
+    assert "set_site_cookie" in closed["next_step"]
+    kept = await agent.call("set_site_cookie", site=closed["page"], cookie="Cookie: session=stand-session-1; a=1")
+    assert kept["state"] == "kept" and kept["survives_a_restart"] is True
+    assert "Released: 2017" in (await details())["description"]
+    log = await agent.call("logs", source="media-agent", contains="set_site_cookie")
+    assert log["lines"] and "stand-session" not in str(log)
+    # Without the cookie the text it has opened is forgotten too.
+    assert (await agent.call("set_site_cookie", site=closed["page"], cookie=""))["state"] == "forgotten"
+    assert (await details())["description_error"] == "the page asks for a login"
+
+
 async def test_full_text_and_other_files(agent, stand, dark):
     job_id, _, found = await agent.search(dark)
     release_id = topic(found, "Secrets of Winden")["release_id"]

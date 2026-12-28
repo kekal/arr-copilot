@@ -38,6 +38,8 @@ class Config:
     shikimori_url: str = ""
     wikidata_url: str = ""
     guide_pause: float = 5
+    # A folder that survives a restart, for the cookies of sites; empty = only in memory.
+    state_folder: str = ""
     log_level: str = "INFO"
     port: int = 8765
 
@@ -96,6 +98,7 @@ class Config:
             guide_pause=seconds("GUIDE_PAUSE", 5),
             shikimori_url=text("SHIKIMORI_URL", "https://shikimori.io") if guides else "",
             wikidata_url=text("WIKIDATA_URL", "https://www.wikidata.org") if guides else "",
+            state_folder=text("STATE_FOLDER"),
             log_level=level,
         )
 

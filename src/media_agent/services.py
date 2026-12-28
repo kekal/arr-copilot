@@ -3,6 +3,7 @@
 import logging
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
+from pathlib import Path
 from typing import Any
 
 from mcp.server.mcpserver import Context
@@ -14,6 +15,7 @@ from .clients.qbittorrent import QbittorrentClient
 from .clients.sonarr import SonarrClient
 from .compact import Redactor
 from .config import Config
+from .cookies import Cookies
 from .errors import ServiceError
 from .jobs import Job, Jobs
 from .journal import Journal
@@ -33,6 +35,7 @@ class Services:
     web: Web
     guides: Guides
     journal: Journal
+    cookies: Cookies
     jobs: Jobs = field(default_factory=Jobs)
     descriptions: Descriptions = field(init=False)
 
@@ -43,10 +46,12 @@ class Services:
     def create(cls, config: Config) -> "Services":
         redactor = Redactor()
         redactor.add(config.mcp_token, config.qbittorrent_password)
+        cookies = Cookies(redactor, Path(config.state_folder) / "cookies.json" if config.state_folder else None)
         return cls(
             config=config,
             redactor=redactor,
             journal=Journal(redactor),
+            cookies=cookies,
             sonarr=SonarrClient(config.sonarr_url, config.sonarr_api_key, redactor),
             jackett=JackettClient(config.jackett_url, config.jackett_api_key, redactor),
             qbittorrent=QbittorrentClient(
@@ -57,6 +62,7 @@ class Services:
                 config.jackett_url,
                 (config.sonarr_url, config.jackett_url, config.jackett_url_for_sonarr, config.qbittorrent_url),
                 config.flaresolverr_url,
+                cookies,
             ),
         )
 

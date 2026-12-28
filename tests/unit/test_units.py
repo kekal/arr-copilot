@@ -22,6 +22,7 @@ from media_agent.clients.jackett import JackettClient, short_error
 from media_agent.clients.sonarr import missing
 from media_agent.compact import RedactingFormatter, Redactor, clean, human_size, human_time
 from media_agent.config import Config, ConfigError, is_local
+from media_agent.cookies import Cookies, site_of
 from media_agent.errors import ServiceError
 from media_agent.facts import comment_pages, page_key
 from media_agent.jobs import Jobs
@@ -394,6 +395,46 @@ async def test_a_page_is_read_once(monkeypatch):
     await pages.read("b", 5, False)
     await pages.read("b", 5, False)
     assert asked[5:] == ["b", "b"]
+
+
+async def test_cookies_of_sites(tmp_path, monkeypatch):
+    assert site_of("T.example") == site_of("https://t.example:443/a?b=1") == "https://t.example"
+    assert site_of("http://t.example:81/") == "http://t.example:81" and site_of("file:///etc") == site_of("") == ""
+    redactor = Redactor()
+    path = tmp_path / "cookies.json"
+    cookies = Cookies(redactor, path)
+    assert cookies.put("https://t.example/topic?id=1", "Cookie: uid=7; pass=0123456789abcdef;") == ("https://t.example", True)
+    assert "0123456789abcdef" not in redactor.text("x 0123456789abcdef x") and redactor.text("uid 7") == "uid 7"
+    for bad in ("no pairs", "a=1\r\nHost: x", "a=\u0451"):
+        with pytest.raises(ServiceError, match="not a cookie"):
+            cookies.put("t.example", bad)
+    # After a restart it is still there, and only for this site.
+    again = Cookies(Redactor(), path)
+    assert again.header("https://t.example/x") == {"Cookie": "uid=7; pass=0123456789abcdef"}
+    assert again.header("http://t.example/x") == again.header("https://other.t.example/x") == {}
+
+    sent = []
+
+    def handler(request):
+        sent.append((request.url.host, request.headers.get("cookie")))
+        if request.url.path == "/away":
+            return httpx.Response(302, headers={"location": "https://other.example/x"})
+        return httpx.Response(200, content=b"ok", headers={"set-cookie": "uid=0"})
+
+    async def public(host):
+        return False
+
+    monkeypatch.setattr(web_module, "is_internal", public)
+    web = Web("http://10.0.0.5:9117", (), cookies=again)
+    web._client = httpx.AsyncClient(transport=httpx.MockTransport(handler))
+    for page in ("a", "b", "away"):
+        await web.fetch(f"https://t.example/{page}", 5)
+    ours = ("t.example", "uid=7; pass=0123456789abcdef")
+    assert sent == [ours, ours, ours, ("other.example", None)]
+    assert again.put("t.example", "") == ("https://t.example", True) and Cookies(Redactor(), path).header("https://t.example") == {}
+    # A guest is told that there is no such topic and is offered to log in.
+    with pytest.raises(ServiceError, match="login"):
+        describe(Page(200, b"<a href='login.php'>Log in</a> No such topic", ""), False)
 
 
 async def test_web_limits(monkeypatch):
