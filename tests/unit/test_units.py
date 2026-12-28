@@ -199,6 +199,12 @@ def test_titles_to_search_for():
         "Skeleton Knight in Another World",
     ]
     assert search_names((), {"title": "Dark"}) == ["Dark"]
+    # Releases write "wo", "o" or "o (wo)", so the title is cut there; one word that is left would be too little.
+    potion = {"title": "Suki na Hito ni Horegusuri wo Irai sareta Majo"}
+    assert search_names((), potion) == ["Suki na Hito ni Horegusuri"]
+    assert search_names(("Horegusuri",), potion) == ["Horegusuri"]
+    assert search_names(("Horegusuri o (wo) Irai Sareta Majo",), {"title": "X"}) == ["Irai Sareta Majo", "X"]
+    assert search_names((), {"title": "Hige wo Soru"}) == ["Hige wo Soru"]
     assert len(search_names(tuple("abcdefg"), skeleton)) == 5
     assert [base(t) for t in ("Name 2nd Season", "Name II", "Name S2", "Area 51", "II")] == [
         "Name",
@@ -295,6 +301,7 @@ def test_what_titles_and_files_tell():
     # A short extra is not an episode.
     assert episodes([*names, {"name": "NCOP.mkv", "size_bytes": 10}]) == ("1-3", 3)
     assert episodes(files("S02E{:02d}.mkv", [1, 2, 5])) == ("S2: 1-2, 5", 3)
+    assert episodes(files("Name \u2013 S01EP{:02d} [1080p][Group].mkv", [1, 2, 3])) == ("S1: 1-3", 3)
     assert episodes(files("same{}.mkv", ["", " a"])) == (None, 2)
     assert episodes(files("v{}.mkv", [2])) == (None, 1) and episodes(files("Name - ep {}.mkv", [7])) == ("7", 1)
     assert row({"title": "X", "tracker": "T"}, {"files": files("v{}.mkv", [2])})["columns"]["Episodes"] == "1 file"

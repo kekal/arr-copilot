@@ -32,7 +32,7 @@ NOISE = re.compile(
 )
 # "v2" and "Studio3" are not episodes, "E05" and "ep 5" are.
 NUMBER = re.compile(r"(?i)(?<![a-z\d])(?:episode|ep?)?\s?(\d+)(?!\d)")
-SEASON_EPISODE = re.compile(r"(?i)s(\d{1,2})[ ._-]*e(\d{1,4})")
+SEASON_EPISODE = re.compile(r"(?i)s(\d{1,2})[ ._-]*ep?[ ._-]*(\d{1,4})")
 RANGE_IN_TITLE = re.compile(r"(?<![\d.])(\d{1,4})\s*[-\u2013]\s*(\d{1,4})(?![\d.pi])")
 
 

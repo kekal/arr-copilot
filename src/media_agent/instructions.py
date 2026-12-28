@@ -79,16 +79,19 @@ suggest adding it: the search does not start without that. An earlier release is
 previous_release_seasons: which seasons were already taken from it. Check it first. Search for the first episode of \
 the season even if the fifth one is needed. Search for a whole season only on request. Titles: \
 translators invent freely and every site has a translation of its own, so never rely on a translation you made up. \
-Trackers usually write the original title next to the translated one: pass the original title in queries, the server \
-adds the titles known to Sonarr by itself. If little was found, take a title from translated_titles.from_releases of \
+Trackers usually write the original title next to the translated one: pass in queries the original title and next to \
+it one or two rare words of it: a tracker looks for all the words at once, everyone writes particles and endings in \
+their own way, and a long query loses releases. The server adds the titles known to Sonarr by itself. If little was \
+found, take a title from translated_titles.from_releases of \
 the result, which the trackers write themselves, or from from_guides, which is only a hint, and search with \
 source=jackett once more: some trackers write only the translation. from_guides comes from Shikimori and Wikidata, free \
 sites that must be treated with care: the server asks them by itself, once per title and only when nothing else helped. \
 Do not repeat a request in other words to get another answer from them, and never open these sites yourself. If nothing suits, search in Jackett at \
 once, without asking. A suitable release has the episodes the person needs: single episodes do not replace a whole \
 season. Drop what does not fit, then ask for the files and the description of the rest. If something suits but looks \
-doubtful, search in Jackett as well. Do not drop a release with an unfamiliar title: compare the number of files with \
-the number of episodes of the season and say that this is a guess. If a season was asked for, mention single episodes \
+doubtful, search in Jackett as well. Do not drop a release with an unfamiliar title or without one: compare the number of \
+files with the number of episodes of the season. Never leave out a doubtful release silently: put it in the table and \
+say below what the doubt is. If a season was asked for, mention single episodes \
 in one line, not in the table.
 
 Choice. Show the suitable releases always as one table, a single release too:
@@ -212,7 +215,8 @@ TOOLS = {
         + "Starts a search for releases and returns the number of the job at once. Search for the first episode of the "
         "season even if another one is needed: numbers in titles are often wrong, and a search for the first episode finds "
         "almost every release of the season. A search for a whole season is very long, use it only on request. Pass in "
-        "queries the original title; the server adds the titles known to Sonarr. Do not make up a translation: take it "
+        "queries the original title and one or two rare words of it: a long query loses releases. The server adds the titles "
+        "known to Sonarr. Do not make up a translation: take it "
         "from translated_titles of the result. If Sonarr "
         "returns nothing, the search goes on in Jackett by itself. If it returned only unsuitable releases, start a search "
         "with source=jackett without asking. The person has named a tracker: search with source=jackett and this tracker "

@@ -10,6 +10,8 @@ CYRILLIC = re.compile(r"[\u0400-\u04ff]")
 # "II", "2nd Season", "S2", "TV-2" at the end: trackers write the number of a season in their own way.
 SEASON_SUFFIX = re.compile(r"(?i)[\s:,-]+(s\d+|season \d+|\d+(st|nd|rd|th) season|part \d+|tv-?\d*|i{2,3}|iv|\d)$")
 LEADING_TAGS = re.compile(r"^(\s*\[[^\]]*\])+")
+# The Japanese particle that everyone writes in their own way: "wo", "o", "o (wo)".
+PARTICLE = re.compile(r"(?i)\s+(?:wo|o)(?=\s)(?:\s*\((?:wo|o)\))?\s+")
 PARENTHESES = re.compile(r"\([^)]*\)")
 
 
@@ -31,6 +33,13 @@ def covers(short: str, long: str) -> bool:
     return bool(words) and set(words) <= set(simple(long).split())
 
 
+def common_part(title: str) -> str:
+    """The longest piece of the title without the particle: one other letter in a query hides a release."""
+    part = max(PARTICLE.split(title), key=len).strip()
+    # A single word is found in too many other titles.
+    return part if len(part.split()) > 1 else title
+
+
 def known_titles(series: dict) -> list[str]:
     return [series["title"], *(t["title"] for t in series.get("alternateTitles") or [])]
 
@@ -49,7 +58,7 @@ def originals(series: dict) -> list[str]:
 def search_names(asked: tuple[str, ...], series: dict) -> list[str]:
     """What to ask the trackers: the titles of the agent and always the original ones."""
     names: list[str] = []
-    for name in [*asked, *originals(series)[:3]]:
+    for name in map(common_part, [*asked, *originals(series)[:3]]):
         if any(covers(other, name) for other in names):
             continue
         names = [other for other in names if not covers(name, other)] + [name]
