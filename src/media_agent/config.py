@@ -28,6 +28,8 @@ class Config:
     sonarr_api_key: str = ""
     jackett_api_key: str = ""
     sonarr_category: str = ""
+    # Empty = pages behind a challenge stay unread.
+    flaresolverr_url: str = ""
     sonarr_search_timeout: float = 1800
     jackett_tracker_timeout: float = 120
     # Clients drop a call after about a minute. A longer command goes on in the background; only the stand changes this.
@@ -66,6 +68,8 @@ class Config:
             raise ConfigError("Variables are not set: " + ", ".join(missing))
         urls = {name: text(name).rstrip("/") for name in ("SONARR_URL", "JACKETT_URL", "QBITTORRENT_URL")}
         urls["JACKETT_URL_FOR_SONARR"] = text("JACKETT_URL_FOR_SONARR", urls["JACKETT_URL"]).rstrip("/")
+        if text("FLARESOLVERR_URL"):
+            urls["FLARESOLVERR_URL"] = text("FLARESOLVERR_URL").rstrip("/")
         for name, url in urls.items():
             if not url.startswith(("http://", "https://")):
                 raise ConfigError(f"{name}: the address must begin with http:// or https://")
@@ -84,6 +88,7 @@ class Config:
             qbittorrent_password=text("QBITTORRENT_PASSWORD"),
             sonarr_api_key=text("SONARR_API_KEY"),
             jackett_api_key=text("JACKETT_API_KEY"),
+            flaresolverr_url=urls.get("FLARESOLVERR_URL", ""),
             sonarr_category=text("SONARR_CATEGORY"),
             sonarr_search_timeout=seconds("SONARR_SEARCH_TIMEOUT", 1800),
             jackett_tracker_timeout=seconds("JACKETT_TRACKER_TIMEOUT", 120),

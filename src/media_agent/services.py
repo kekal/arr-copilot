@@ -51,6 +51,7 @@ class Services:
             web=Web(
                 config.jackett_url,
                 (config.sonarr_url, config.jackett_url, config.jackett_url_for_sonarr, config.qbittorrent_url),
+                config.flaresolverr_url,
             ),
         )
 

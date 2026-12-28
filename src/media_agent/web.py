@@ -13,8 +13,7 @@ from .errors import ServiceError
 MAX_BYTES = 10 * 1024 * 1024
 MAX_REDIRECTS = 5
 HEADERS = {"User-Agent": "Mozilla/5.0 (compatible)", "Accept-Language": "ru,en;q=0.8"}
-FLARESOLVERR_URL = "http://172.17.0.1:8191/v1"
-FLARESOLVERR_TIMEOUT = 60000  # миллисекунды, maxTimeout для FlareSolverr
+FLARESOLVERR_TIMEOUT = 60000  # milliseconds, maxTimeout of FlareSolverr
 CHALLENGE_MARKERS = (
     "just a moment",
     "checking your browser",
@@ -24,25 +23,25 @@ CHALLENGE_MARKERS = (
     "h-captcha",
 )
 
+
 @dataclass(frozen=True)
 class Page:
     status: int
     content: bytes
     content_type: str
-    
+
 
 def looks_like_challenge(content: bytes) -> bool:
-    """Похоже ли содержимое на страницу challenge от Cloudflare."""
+    """Whether the content looks like a challenge page of Cloudflare."""
     text = content[:4096].decode("utf-8", "ignore").lower()
     return any(marker in text for marker in CHALLENGE_MARKERS)
 
 
-async def flaresolverr_fetch(url: str) -> "Page | str":
-    """Отправить запрос в FlareSolverr и вернуть готовую страницу или magnet-ссылку.
+async def flaresolverr_fetch(service: str, url: str) -> "Page | str":
+    """Send the request to FlareSolverr at `service` and return the finished page or a magnet link.
 
-    Возвращённый HTML — это результат, полученный браузером после прохождения challenge.
-    Повторно отправлять запрос с полученными cookie бессмысленно: cf_clearance привязан
-    к TLS-отпечатку и User-Agent браузера, а не к httpx.
+    The HTML is what the browser got after the challenge. Repeating the request with its cookies is useless:
+    cf_clearance is bound to the TLS fingerprint and the User-Agent of the browser, not to httpx.
     """
     payload = {
         "cmd": "request.get",
@@ -53,22 +52,22 @@ async def flaresolverr_fetch(url: str) -> "Page | str":
         async with asyncio.timeout(FLARESOLVERR_TIMEOUT / 1000 + 10):
             async with httpx.AsyncClient() as client:
                 response = await client.post(
-                    FLARESOLVERR_URL,
+                    f"{service}/v1",
                     json=payload,
                     headers={"Content-Type": "application/json"},
                 )
     except (httpx.HTTPError, TimeoutError) as error:
         raise ServiceError(
             "Tracker",
-            f"FlareSolverr недоступен ({type(error).__name__})",
-            "Проверьте, что FlareSolverr запущен на 172.17.0.1:8191",
+            f"FlareSolverr is unavailable ({type(error).__name__})",
+            "Check that FlareSolverr is running and FLARESOLVERR_URL is right",
         ) from error
 
     if response.status_code != 200:
         raise ServiceError(
             "Tracker",
-            f"FlareSolverr ответил кодом {response.status_code}",
-            "Повторите позже или выберите другой релиз",
+            f"FlareSolverr answered with code {response.status_code}",
+            "Repeat later or choose another release",
         )
 
     try:
@@ -76,15 +75,15 @@ async def flaresolverr_fetch(url: str) -> "Page | str":
     except ValueError as error:
         raise ServiceError(
             "Tracker",
-            "FlareSolverr вернул не JSON",
-            "Проверьте версию FlareSolverr",
+            "FlareSolverr did not return JSON",
+            "Check the version of FlareSolverr",
         ) from error
 
     if data.get("status") != "ok":
         raise ServiceError(
             "Tracker",
-            f"FlareSolverr не решил challenge: {data.get('message', 'unknown')}",
-            "Повторите позже или выберите другой релиз",
+            f"FlareSolverr did not solve the challenge: {data.get('message', 'unknown')}",
+            "Repeat later or choose another release",
         )
 
     solution = data.get("solution") or {}
@@ -97,9 +96,6 @@ async def flaresolverr_fetch(url: str) -> "Page | str":
         content=(solution.get("response") or "").encode("utf-8"),
         content_type=(solution.get("headers") or {}).get("content-type", "text/html"),
     )
-
-
-
 
 
 def origin(url: str) -> tuple[str, str, int | None]:
@@ -117,8 +113,9 @@ async def is_internal(host: str) -> bool:
 
 
 class Web:
-    def __init__(self, trusted: str, service_urls: tuple[str, ...]):
+    def __init__(self, trusted: str, service_urls: tuple[str, ...], flaresolverr: str = ""):
         """`trusted` is the Jackett address: the only internal target allowed for a redirect."""
+        self._flaresolverr = flaresolverr
         self._trusted = origin(trusted)
         self._service_hosts = {origin(url)[1] for url in service_urls}
         self._client = httpx.AsyncClient(follow_redirects=False, headers=HEADERS)
@@ -166,9 +163,9 @@ class Web:
                 content = b"".join(chunks)
                 content_type = response.headers.get("content-type", "")
 
-                # Cloudflare challenge: передать запрос в FlareSolverr и вернуть его HTML как есть.
-                if response.status_code in (403, 503) and looks_like_challenge(content):
-                    return await flaresolverr_fetch(url)
+                # Cloudflare challenge: pass the request to FlareSolverr and return its HTML as is.
+                if self._flaresolverr and response.status_code in (403, 503) and looks_like_challenge(content):
+                    return await flaresolverr_fetch(self._flaresolverr, url)
 
                 return Page(response.status_code, content, content_type)
         raise ServiceError("Tracker", "too many redirects", "Choose another release")
