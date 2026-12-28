@@ -23,6 +23,10 @@ WAITING = {"importPending", "importBlocked"}
 ACTIVE = {"downloading", "importing"}
 REFRESH_SECONDS = 10
 IMPORT_TIMEOUT = 2 * 60 * 60
+# The script that joins sound with the video, see sonarr/join-audio.sh. A long series takes a while.
+SCRIPT = "join-audio.sh"
+JOIN_TIMEOUT = 2 * 60 * 60
+RESCAN_SECONDS = 120
 
 DownloadId = Annotated[str, Field(min_length=1, description="download_id from pending_imports")]
 
@@ -86,6 +90,12 @@ def register(mcp: MCPServer, services: Services) -> None:
             ),
             key=download_id.upper(),
         )
+
+    @tool("join_audio", ToolAnnotations(read_only_hint=False, destructive_hint=False, idempotent_hint=True))
+    async def join_audio(
+        ctx: Context, series_id: Annotated[int, Field(description="Id of the series from series_overview")]
+    ) -> CallToolResult:
+        return await services.run(ctx, "join_audio", lambda job: join(services, job, series_id), key=series_id)
 
     @tool("remove_from_queue", ToolAnnotations(read_only_hint=False, destructive_hint=False, idempotent_hint=True))
     async def remove_from_queue(
@@ -209,11 +219,12 @@ async def pending_one(
         result["history"] = await facts.download_facts(services, history, [])
         result["hint"] = "Sonarr did not find out the series, give series_id and season to see the library"
         return result
-    series, episodes, files, wanted = await asyncio.gather(
+    series, episodes, files, wanted, sizes = await asyncio.gather(
         sonarr.series_by_id(series_id),
         sonarr.episodes(series_id),
         sonarr.episode_files(series_id),
         sonarr.wanted(),
+        facts.imported_sizes(services, series_id),
     )
     if not season_given and series_id == from_history:
         grabbed_ids = {r.get("episodeId") for r in grabbed}
@@ -227,7 +238,7 @@ async def pending_one(
         {"path": item["path"], "size_bytes": item["size"], "season": own["season"], "episodes": own["episodes"]}
         for item in items
         for file in files
-        if item.get("size") and item["size"] == file.get("size")
+        if facts.same_size(item.get("size"), file, sizes)
         for own in [facts.library_file(file, episodes)]
     ]
     result["size_matches"] = matches
@@ -269,7 +280,7 @@ async def track_plan(services: Services, download_id: str, paths: list[str]) -> 
     if copied:
         hints.append(
             "Sonarr puts the tracks for_library next to the video under the name of the episode. Advise the person to check the sound of one "
-            "episode: not every player picks up a track in a separate file"
+            "episode: not every player picks up a track in a separate file, unless Sonarr is set up to join it with the video"
         )
     if crowded:
         hints.append(
@@ -351,7 +362,8 @@ async def run_import(
     await sonarr.series_by_id(series_id)
     episodes = {e["id"]: e for e in await check_episodes(services, series_id, wanted)}
     library = {f["id"]: f for f in await sonarr.episode_files(series_id)}
-    known_sizes = {f.get("size") for f in library.values()}
+    sizes = await facts.imported_sizes(services, series_id)
+    known_sizes = {f.get("size") for f in library.values()} | {sizes[i] for i in library if i in sizes}
     undecided = [p for p, f in offered.items() if p not in {*paths, *skip_paths} and f.get("size") not in known_sizes]
     if undecided:
         # After a partial import Sonarr may drop the record, and nobody would remember the rest.
@@ -371,7 +383,7 @@ async def run_import(
             to_send.append(item)
         elif (
             len(old) == 1
-            and old[0].get("size") == size
+            and facts.same_size(size, old[0], sizes)
             and all(episodes[e].get("episodeFileId") for e in item.episode_ids)
         ):
             same.append(item.path)
@@ -471,6 +483,73 @@ async def send_import(services: Services, files: list[dict]) -> str:
             "Some files may have been imported, check pending_imports and series_overview",
         )
     return command["queued"]
+
+
+async def join(services: Services, job: Job, series_id: int) -> dict:
+    """Ask the script inside the container of Sonarr to join the tracks: only it has the files and ffmpeg."""
+    sonarr = services.sonarr
+    series = await sonarr.series_by_id(series_id)
+    script = next(
+        (
+            n
+            for n in await sonarr.notifications()
+            if n.get("implementation") == "CustomScript"
+            and any(str(f.get("value") or "").endswith(f"/{SCRIPT}") for f in n["fields"] if f["name"] == "path")
+        ),
+        None,
+    )
+    if script is None:
+        raise ServiceError(
+            "Sonarr",
+            f"has no custom script {SCRIPT}",
+            "The person sets it up once: the section about sound in separate files in README.md of this server",
+        )
+    before = {f["id"]: f.get("size") for f in await sonarr.episode_files(series_id)}
+    label = f"join-audio-{series_id}"
+    # Left from a run that was cut short.
+    for tag in [t for t in await sonarr.tags() if t["label"] == label]:
+        await sonarr.remove_tag(tag["id"])
+    tag = await sonarr.add_tag(label)
+    job.update("joining")
+    problem = None
+    try:
+        await sonarr.test_notification(script, JOIN_TIMEOUT)
+    except ServiceError as error:
+        if error.status != 400:
+            raise
+        problem = "some tracks were not joined, these files stayed as they were. The reasons are in the log of the script, /config/logs/join-audio.txt of Sonarr"
+    finally:
+        ignored = any(t["id"] == tag["id"] for t in await sonarr.tags())
+        if ignored:
+            await sonarr.remove_tag(tag["id"])
+    if ignored:
+        raise ServiceError(
+            "Sonarr",
+            f"started {SCRIPT}, but it did not take the request",
+            "The script is of an older version or has no ffmpeg: the person copies the new one from the folder sonarr of this server",
+        )
+    # Sonarr learns the new sizes and the languages of the sound only from the disk.
+    command = await sonarr.send_command({"name": "RescanSeries", "seriesId": series_id})
+    for _ in range(RESCAN_SECONDS):
+        if command["status"] not in ("queued", "started"):
+            break
+        await asyncio.sleep(1)
+        command = await sonarr.command(command["id"])
+    files, episodes = await asyncio.gather(sonarr.episode_files(series_id), sonarr.episodes(series_id))
+    changed = {f["id"]: f for f in files if f["id"] in before and f.get("size") != before[f["id"]]}
+    return {
+        "series": series["title"],
+        "joined": [
+            {
+                "episode": episode_number(e),
+                "audio_languages": (changed[e["episodeFileId"]].get("mediaInfo") or {}).get("audioLanguages"),
+            }
+            for e in episodes
+            if e.get("episodeFileId") in changed
+        ],
+        "problem": problem,
+        "hint": None if changed or problem else "No video of this series has a separate sound track beside it",
+    }
 
 
 async def remove(services: Services, download_ids: list[str]) -> dict:

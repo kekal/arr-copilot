@@ -19,7 +19,8 @@ services:
       retries: 30
 
   sonarr:
-    image: linuxserver/sonarr:4.0.15.2941-ls292
+    build: {context: ., dockerfile: sonarr.Dockerfile}
+    image: media-agent-stand-sonarr
     depends_on: {tracker: {condition: service_healthy}}
     environment:
       PUID: 1000
@@ -28,7 +29,9 @@ services:
       SONARR__AUTH__METHOD: Forms
       SONARR__AUTH__REQUIRED: DisabledForLocalAddresses
       SONARR__LOG__LEVEL: debug
-    volumes: [data:/data]
+    volumes:
+      - data:/data
+      - ../sonarr:/scripts:ro
     ports: ["18989:8989"]
 
   jackett:

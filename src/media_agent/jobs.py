@@ -79,6 +79,8 @@ class Job:
                 return f"The result is out of date, searching again, elapsed: {passed}"
             case "importing":
                 return f"Sonarr is importing, elapsed: {passed}"
+            case "joining":
+                return f"The sound is being put into the video, elapsed: {passed}"
             case "done":
                 return "Done"
             case "failed":

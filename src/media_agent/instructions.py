@@ -290,6 +290,13 @@ TOOLS = {
         "decided: each is either in items, or in skip_paths, or matches the library by size. Do not import files that match "
         "by size again. Set allow_replace=true only after the person has agreed."
     ),
+    "join_audio": (
+        "Puts sound tracks that lie beside the videos of a series into these videos: Plex does not play them from separate "
+        "files. Call it only when the person has asked. It works on the library, all seasons of the series, and touches "
+        "neither the downloads nor videos without such tracks. Nothing is converted, the names stay, the new track plays by "
+        "default. New imports are joined by themselves, so this is for older ones. About a quarter of a minute per "
+        "episode: wait through job_status."
+    ),
     "remove_from_queue": (
         "Removes a record from the queue of Sonarr. The torrent and the files stay. Only when the person has asked to import or "
         "to sort out the downloads. Use it when everything in the release is "

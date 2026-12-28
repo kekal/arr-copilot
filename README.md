@@ -92,6 +92,17 @@ Such a client needs the same bridge.
 
 3. Restart the client.
 
+## Sound in separate files
+
+Plex does not play a sound track that lies beside the video. [sonarr/join-audio.sh](sonarr/join-audio.sh) puts such tracks into the video right after an import, without converting anything. The name and the container of the video stay the same. It works without the agent too.
+
+1. Copy the script into the folder that is mounted as `/config` in the container of Sonarr and make it executable.
+2. Give this container `ffmpeg`. For the images of linuxserver.io two variables are enough: `DOCKER_MODS=linuxserver/mods:universal-package-install` and `INSTALL_PACKAGES=ffmpeg`.
+3. In Sonarr turn on **Settings → Media Management → Import Extra Files** and list the formats: `srt,ass,mka,aac,ac3,eac3,dts,flac,mp3,m4a,ogg,opus,wav`.
+4. In Sonarr open **Settings → Connect**, add **Custom Script** with the path `/config/join-audio.sh` and turn on only **On File Import** and **On File Upgrade**.
+
+For episodes that are already in the library ask the agent: "join the sound of this series". Or run it by hand: `docker exec -u abc SONARR_CONTAINER /config/join-audio.sh "/tv/Series/Season 1"`. The results are in `/config/logs/join-audio.txt`.
+
 ## Development
 
 `sh stand/run.sh` runs the tests on real services in Docker. See also [docs/services.md](docs/services.md) and [docs/dependencies.md](docs/dependencies.md).

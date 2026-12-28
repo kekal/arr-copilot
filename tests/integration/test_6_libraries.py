@@ -35,6 +35,8 @@ READS = {
     "languages": {},
     "root_folders": {},
     "indexer_schema": {},
+    "notifications": {},
+    "tags": {},
     "settings": {"section": "indexers"},
 }
 WRITES = {
@@ -42,6 +44,9 @@ WRITES = {
     "send_command": {"body": {"name": "RefreshMonitoredDownloads"}},
     "remove_queue_item": {"queue_id": 1},
     "add_series": {"body": {"tvdbId": 1, "title": "x"}},
+    "add_tag": {"label": ""},
+    "remove_tag": {"tag_id": 999999},
+    "test_notification": {"body": {"name": "x"}, "timeout": 30},
     "update_setting": {"section": "quality_profiles", "body": {"id": 1, "name": "x"}},
     "create_setting": {"section": "custom_formats", "body": {"name": "x"}},
 }

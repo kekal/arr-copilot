@@ -246,6 +246,72 @@ async def test_separate_tracks_follow_the_video(agent, stand, dark, enabled):
     await stand.sonarr("PUT", "/config/mediamanagement", json=settings)
 
 
+async def test_sound_is_joined_with_the_video_after_the_import(agent, stand, dark):
+    """sonarr/join-audio.sh, started by Sonarr itself, and the server that has to recognise the file it has changed."""
+    settings = await stand.sonarr("GET", "/config/mediamanagement")
+    extra = {"importExtraFiles": True, "extraFileExtensions": "mka"}
+    await stand.sonarr("PUT", "/config/mediamanagement", json={**settings, **extra})
+    # An episode that takes the place of another file is an upgrade for Sonarr.
+    events = {"onDownload": True, "onUpgrade": True}
+    await stand._add("notification", "CustomScript", "Join", {"path": "/scripts/join-audio.sh"}, **events)
+    try:
+        job_id, _, found = await agent.search(dark, source="jackett", queries=["Joined"])
+        release_id = topic(found, "Joined")["release_id"]
+        download = (await agent.call("grab_release", job_id=job_id, release_id=release_id))["hash"]
+        await stand.waiting(download)
+        about = {"download_id": download, "series_id": dark}
+        one = await agent.call("pending_imports", **about, season=1)
+        [tenth] = await episode_ids(agent, dark, 1, [10])
+        items = [{"path": one["to_import"][0]["path"], "episode_ids": [tenth]}]
+        result = await agent.finish_or(
+            await agent.call("import_files", **about, items=items, allow_replace=True, remove_from_queue=False)
+        )
+        assert len(result["imported"]) == 1
+
+        async def file():
+            episode = await stand.sonarr("GET", f"/episode/{tenth}")
+            return await stand.sonarr("GET", f"/episodefile/{episode['episodeFileId']}")
+
+        path = Path((await file())["path"])
+        shown = "stream=codec_type:stream_tags=language:stream_disposition=default"
+        streams = await stand.run("sonarr", "ffprobe", "-v", "error", "-show_entries", shown, "-of", "csv=p=0", str(path))
+        # The new track is the first one and plays by default, the old one is still there.
+        assert streams.split() == ["video,0", "audio,1,rus", "audio,0,jpn"]
+        assert [p.name for p in path.parent.iterdir() if p.name.startswith(path.stem)] == [path.name]
+        # The release is untouched, and the file in the library is recognised in spite of its new size.
+        assert (await stand.torrents())[download]["progress"] == 1
+        await stand.run_command("RescanSeries", seriesId=dark)
+        source = Path(items[0]["path"]).stat().st_size
+        assert (await file())["size"] == path.stat().st_size > source
+        again = await agent.call("pending_imports", **about, season=1)
+        assert [m["path"] for m in again["size_matches"]] == [items[0]["path"]]
+        same = await agent.call("import_files", **about, items=items, remove_from_queue=False)
+        assert same["already_in_library"] == [items[0]["path"]] and not same.get("imported")
+
+        # The same on request, for a file that was imported before the script came. Nothing to join is not an error.
+        for left in path.parent.parent.rglob("*.mka"):
+            left.unlink()  # noise of another test
+        nothing = await agent.finish_or(await agent.call("join_audio", series_id=dark))
+        assert "joined" not in nothing and "No video" in nothing["hint"]
+        path.write_bytes(Path(items[0]["path"]).read_bytes())
+        path.with_suffix(".mka").write_bytes(Path(items[0]["path"]).with_suffix(".mka").read_bytes())
+        await stand.run_command("RescanSeries", seriesId=dark)
+        asked = await agent.finish_or(await agent.call("join_audio", series_id=dark))
+        assert [j["episode"] for j in asked["joined"]] == ["S01E10"] and "problem" not in asked
+        assert "rus" in asked["joined"][0]["audio_languages"] and not path.with_suffix(".mka").exists()
+        # What cannot be joined is reported and stays as it was.
+        path.with_suffix(".mka").write_bytes(b"noise")
+        broken = await agent.finish_or(await agent.call("join_audio", series_id=dark))
+        assert "not joined" in broken["problem"] and path.with_suffix(".mka").read_bytes() == b"noise"
+        path.with_suffix(".mka").unlink()
+        assert not [t for t in await stand.sonarr("GET", "/tag") if t["label"].startswith("join-audio")]
+    finally:
+        for script in await stand.sonarr("GET", "/notification"):
+            await stand.sonarr("DELETE", f"/notification/{script['id']}")
+        await stand.sonarr("PUT", "/config/mediamanagement", json=settings)
+    assert "no custom script" in (await agent.fail("join_audio", series_id=dark))["error"]
+
+
 async def test_a_part_first_and_the_rest_later(agent, stand, dark):
     job_id, _, found = await agent.search(dark, source="jackett", queries=["Portion"])
     release = {"job_id": job_id, "release_id": topic(found, "Portion")["release_id"]}

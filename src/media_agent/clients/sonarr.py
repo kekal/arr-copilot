@@ -179,6 +179,12 @@ class SonarrClient:
     async def root_folders(self) -> list[dict]:
         return await self._call("RootFolderApi", "list_root_folder")
 
+    async def notifications(self) -> list[dict]:
+        return await self._call("NotificationApi", "list_notification")
+
+    async def tags(self) -> list[dict]:
+        return await self._call("TagApi", "list_tag")
+
     async def indexer_schema(self) -> list[dict]:
         return await self._call("IndexerApi", "list_indexer_schema")
 
@@ -209,6 +215,22 @@ class SonarrClient:
             blocklist=False,
             skip_redownload=True,
             change_category=False,
+        )
+
+    async def add_tag(self, label: str) -> dict:
+        return await self._call("TagApi", "create_tag", read=False, tag_resource=sonarr.TagResource(label=label))
+
+    async def remove_tag(self, tag_id: int) -> None:
+        await self._call("TagApi", "delete_tag", read=False, id=tag_id)
+
+    async def test_notification(self, body: dict, timeout: float) -> None:
+        """The button Test of a connection: a custom script runs, and the answer comes when it has ended."""
+        await self._call(
+            "NotificationApi",
+            "test_notification",
+            read=False,
+            timeout=timeout,
+            notification_resource=lossless(sonarr.NotificationResource, body),
         )
 
     async def add_series(self, body: dict) -> dict:

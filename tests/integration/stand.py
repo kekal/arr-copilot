@@ -129,6 +129,12 @@ class Stand:
     async def disk_changes(self, name: str) -> list:
         return (await self.docker.get(f"/containers/{self.container(name)}/changes")).json() or []
 
+    async def run(self, name: str, *command: str) -> str:
+        """Run a program inside a container of the stand and return what it has printed."""
+        body = {"Cmd": command, "AttachStdout": True, "AttachStderr": True, "Tty": True}
+        made = (await self.docker.post(f"/containers/{self.container(name)}/exec", json=body)).json()
+        return (await self.docker.post(f"/exec/{made['Id']}/start", json={"Detach": False, "Tty": True})).text
+
     async def recheck(self, torrent_hash: str) -> None:
         await self.http.post(f"{QBITTORRENT}/api/v2/torrents/recheck", data={"hashes": torrent_hash})
         await asyncio.sleep(1)

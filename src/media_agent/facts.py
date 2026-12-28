@@ -46,6 +46,21 @@ def library_file(file: dict, episodes: list[dict]) -> dict:
     }
 
 
+async def imported_sizes(services: Services, series_id: int) -> dict[int, int]:
+    """The size every file had when it was imported: later a script may have put separate sound into the video."""
+    sizes: dict[int, int] = {}
+    for record in await services.sonarr.series_history(series_id):
+        data = record.get("data") or {}
+        if record["eventType"] == IMPORTED and str(data.get("fileId", "")).isdigit() and str(data.get("size", "")).isdigit():
+            sizes[int(data["fileId"])] = int(data["size"])
+    return sizes
+
+
+def same_size(size: int | None, file: dict, imported: dict[int, int]) -> bool:
+    """Whether a file of a release is the one in the library."""
+    return bool(size) and size in (file.get("size"), imported.get(file["id"]))
+
+
 def page_key(url: str) -> str:
     """One page can be written with http or https, www, a trailing slash, an anchor."""
     parts = urlsplit(url)

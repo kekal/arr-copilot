@@ -3,14 +3,19 @@
 import hashlib
 import random
 from dataclasses import dataclass, field
+from pathlib import Path
 
 from bencode2 import bencode
 
 PIECE = 65536
+# Two seconds of a real video and a real sound track for ffmpeg; all other files are noise.
+MEDIA = {f"Joined/{path.name}": path for path in (Path(__file__).parent / "media").iterdir()}
 
 
 def content(name: str, size: int) -> bytes:
     """The same name and size always give the same bytes, so torrents may share files."""
+    if name in MEDIA:
+        return MEDIA[name].read_bytes()
     return random.Random(f"{name}:{size}").randbytes(size)
 
 
@@ -105,6 +110,10 @@ TOPICS = [
         + [(f"RUS Sound [Studio E]/signs/Apart - {n:02d} [AVC].signs.ass", 700 + n) for n in (9, 10)]
         + [("RUS Sound [Studio E]/bonus.mka", 6000)],
         "apart", where="jackett",
+    ),
+    Topic(
+        312, "Joined [E10 of 10] [RUS(ext), JAP+Sub] [WEB-DL 1080p]", "Joined",
+        [(path.name, path.stat().st_size) for path in sorted(MEDIA.values())], "joined", where="jackett",
     ),
     # Only a part of these is downloaded at first. Whole pieces: a missing file must not spoil its neighbour.
     Topic(
