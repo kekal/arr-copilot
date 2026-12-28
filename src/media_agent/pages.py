@@ -1,28 +1,21 @@
-"""Description lines from a release page."""
+"""The text of a release page. The server only takes it out of HTML, understanding it is the work of the agent."""
 
+import asyncio
 import re
+import time
+from collections.abc import Awaitable, Callable
 
 from selectolax.lexbor import LexborHTMLParser
 
 from .errors import ServiceError
 from .web import Page
 
-EXCERPT = 1500
-FULL_TEXT = 6000
-# Pages of Russian trackers use Russian words; the escapes keep this file in English.
-RUSSIAN = (
-    r"\u0432\u0438\u0434\u0435\u043e",  # video
-    r"\u0430\u0443\u0434\u0438\u043e",  # audio
-    r"\u0437\u0432\u0443\u043a",  # sound
-    r"\u043f\u0435\u0440\u0435\u0432\u043e\u0434",  # translation
-    r"\u043e\u0437\u0432\u0443\u0447",  # voiced, voice-over
-    r"\u0441\u0443\u0431\u0442\u0438\u0442\u0440",  # subtitles
-    r"\u043a\u0430\u0447\u0435\u0441\u0442\u0432\u043e",  # quality
-    r"\u0444\u043e\u0440\u043c\u0430\u0442",  # format
-)
-KEYWORDS = re.compile(
-    r"(?i)\b(" + "|".join(RUSSIAN) + r"|video|audio|translation|dub|voice|subtitle|subs\b|quality|format)"
-)
+SHORT_TEXT = 3000
+FULL_TEXT = 10000
+REMEMBERED = 6 * 60 * 60
+MAX_REMEMBERED = 500
+# Forums and trackers call the text of a post by one of these names; the first post is the description.
+POST = ".post_body, .post-body, .postbody, .post_text, .post-text, .message-body, .messageContent"
 CHARSET = re.compile(rb"(?i)<meta[^>]+charset=[\"']?([\w-]+)")
 BLOCKS = "p, div, br, li, tr, td, th, h1, h2, h3, h4, h5, h6, dt, dd, pre, hr"
 ROBOT_CHECK = re.compile(
@@ -44,23 +37,27 @@ def decode(page: Page) -> str:
     return page.content.decode("cp1251", "replace")
 
 
-def page_text(html: str) -> str:
+def page_text(html: str) -> tuple[str, bool]:
+    """The first post, or the whole page if there is nothing like a post, and whether it is a post."""
     tree = LexborHTMLParser(html)
     for node in tree.css("script, style, noscript, head, nav, form"):
         node.decompose()
     for node in tree.css(BLOCKS):
         node.insert_before("\n")
-    text = tree.body.text() if tree.body else ""
-    lines = (re.sub(r"\s+", " ", line).strip() for line in text.splitlines())
-    return "\n".join(line for line in lines if line)
+    post = tree.css_first(POST)
+    for node in (post, tree.body):
+        lines = (re.sub(r"\s+", " ", line).strip() for line in (node.text() if node else "").splitlines())
+        if text := "\n".join(line for line in lines if line):
+            break
+    return text, bool(post and node is post)
 
 
 def cut(text: str, limit: int) -> str:
     return text if len(text) <= limit else text[: limit - 1].rstrip() + "…"
 
 
-def describe(page: Page, full_text: bool) -> str:
-    """Lines about video, sound, translation and subtitles, word for word."""
+def describe(page: Page, full_text: bool = True) -> str:
+    """The description of the release, word for word."""
     html = decode(page)
     if page.status in (401, 403) or ROBOT_CHECK.search(html):
         if ROBOT_CHECK.search(html):
@@ -72,22 +69,35 @@ def describe(page: Page, full_text: bool) -> str:
         raise ServiceError("Tracker", "the page asks for a login", "Rely on the title and the files")
     if page.status >= 400:
         raise ServiceError("Tracker", f"the page answered with code {page.status}", "Rely on the title and the files")
-    text = page_text(html)
-    if full_text:
-        found = cut(text, FULL_TEXT)
-    else:
-        lines = text.split("\n")
-        picked = []
-        for index, line in enumerate(lines):
-            if KEYWORDS.search(line):
-                # "Translation:" on its own line keeps its value on the next one.
-                if line.endswith(":") and index + 1 < len(lines):
-                    line = f"{line} {lines[index + 1]}"
-                if line not in picked:
-                    picked.append(line)
-        found = cut("\n".join(picked), EXCERPT)
-    if not found or (not full_text and re.search(r"(?i)type=[\"']?password", html) and len(text) < 500):
-        if re.search(r"(?i)type=[\"']?password", html):
-            raise ServiceError("Tracker", "the page asks for a login", "Rely on the title and the files")
-        raise ServiceError("Tracker", "the page has no description lines", "Ask for full_text=true if data is missing")
-    return found
+    text, is_post = page_text(html)
+    if not is_post and len(text) < 500 and re.search(r"(?i)type=[\"']?password", html):
+        raise ServiceError("Tracker", "the page asks for a login", "Rely on the title and the files")
+    if not text:
+        raise ServiceError("Tracker", "the page has no text", "Rely on the title and the files")
+    return cut(text, FULL_TEXT if full_text else SHORT_TEXT)
+
+
+class Descriptions:
+    """Texts of pages that were read, so that a page is asked for once in several hours. Failures are not kept."""
+
+    def __init__(self, fetch: Callable[[str, float], Awaitable[Page | str]]):
+        self._fetch = fetch
+        self._known: dict[str, tuple[float, str]] = {}
+        self._locks: dict[str, asyncio.Lock] = {}
+
+    async def read(self, address: str, timeout: float, full_text: bool) -> str:
+        # Two commands at the same time also ask for a page once.
+        async with self._locks.setdefault(address, asyncio.Lock()):
+            until, text = self._known.get(address, (0.0, ""))
+            if time.monotonic() >= until:
+                page = await self._fetch(address, timeout)
+                if isinstance(page, str):
+                    raise ServiceError("Tracker", "a magnet link instead of a page", "Rely on the title")
+                text = describe(page)
+                self._known.pop(address, None)
+                self._known[address] = (time.monotonic() + REMEMBERED, text)
+                while len(self._known) > MAX_REMEMBERED:
+                    oldest = next(iter(self._known))
+                    del self._known[oldest]
+                    self._locks.pop(oldest, None)
+        return text if full_text else cut(text, SHORT_TEXT)

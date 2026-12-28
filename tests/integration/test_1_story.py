@@ -46,7 +46,7 @@ async def test_d_first_episodes(agent, stand, dark):
     details = (await agent.call("release_details", job_id=job_id, release_ids=[release["release_id"]]))["releases"][0]
     assert [f["name"] for f in details["files"]] == [f"{n:02d} chapter.mkv" for n in range(1, 5)]
     assert f"{TRANSLATION}: several voices, Studio A" in details["description"]
-    assert "Released" not in details["description"]
+    assert "Released: 2017" in details["description"]
 
     episodes = await episode_ids(agent, dark, 1, range(1, 5))
     grabbed = await agent.call("grab_release", job_id=job_id, release_id=release["release_id"], episode_ids=episodes)

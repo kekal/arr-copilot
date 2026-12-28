@@ -16,7 +16,6 @@ from ..cards import card, cards
 from ..compact import human_size
 from ..errors import ServiceError
 from ..jobs import MAX_WAIT, Job
-from ..pages import describe
 from ..rows import row
 from ..services import Services, reporter
 from ..titles import base, from_guides, from_releases, known_titles, search_names, simple
@@ -204,7 +203,7 @@ def register(mcp: MCPServer, services: Services) -> None:
         job_id: Annotated[str, Field(description="The job from search_start")],
         release_ids: Annotated[list[str], Field(min_length=1, max_length=MAX_DETAILS)],
         full_text: Annotated[
-            bool, Field(description="The whole text of the page instead of the lines about sound and video")
+            bool, Field(description="A longer piece of the description, when it ends with an ellipsis and data is missing")
         ] = False,
         more: Annotated[
             dict[str, list[str]] | None,
@@ -696,10 +695,8 @@ async def page_description(services: Services, address: str | None, full_text: b
     if not address:
         return {"description_error": "the release has no page address"}
     try:
-        page = await services.web.fetch(address, services.config.jackett_tracker_timeout)
-        if isinstance(page, str):
-            return {"description_error": "a magnet link instead of a page"}
-        return {"description": describe(page, full_text)}
+        timeout = services.config.jackett_tracker_timeout
+        return {"description": await services.descriptions.read(address, timeout, full_text)}
     except ServiceError as error:
         # The owner can open what the server cannot.
         return {"description_error": error.reason, "next_step": error.next_step, "page": address}

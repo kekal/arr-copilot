@@ -244,9 +244,11 @@ async def test_full_text_and_other_files(agent, stand, dark):
     assert [(t["folder"], t["kind"], t["example"]) for t in short["separate_tracks"]] == [
         ("sound", "audio", "rus.ac3"), ("subs", "subtitles", "rus.srt"),
     ]  # fmt: skip
-    assert "Released: 2017" in full["description"] and "Released" not in short["description"]
-    # The .torrent was downloaded once: trackers limit downloads.
-    assert len([r for r in await stand.tracker_requests() if r.startswith("/dl/102")]) == 1
+    assert full["description"] == short["description"] and "Released: 2017" in short["description"]
+    # The .torrent and the page were asked for once: trackers limit downloads and requests.
+    asked = await stand.tracker_requests()
+    assert len([r for r in asked if r.startswith("/dl/102")]) == 1
+    assert len([r for r in asked if r.startswith("/topic/102")]) <= 1
 
 
 async def test_slow_page_goes_to_the_background(impatient, stand, dark):

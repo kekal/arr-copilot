@@ -14,6 +14,7 @@ import pytest
 from bencode2 import bencode
 
 from media_agent import jobs as jobs_module
+from media_agent import pages as pages_module
 from media_agent import web as web_module
 from media_agent.cards import card, ranges
 from media_agent.clients.guides import Site
@@ -26,7 +27,7 @@ from media_agent.facts import comment_pages, page_key
 from media_agent.jobs import Jobs
 from media_agent.journal import Journal
 from media_agent.main import Guard
-from media_agent.pages import decode, describe
+from media_agent.pages import Descriptions, decode, describe
 from media_agent.rows import episodes, episodes_in_title, height, row, sound_inside, video_format
 from media_agent.titles import base, from_releases, originals, search_names
 from media_agent.tools.logs import line
@@ -348,14 +349,51 @@ def test_pages():
     assert dubbing in decode(Page(200, russian.encode("koi8-r"), "text/html; charset=koi8-r"))
     assert dubbing in decode(Page(200, b'<meta charset="windows-1251">' + russian.encode("cp1251"), "text/html"))
     assert dubbing in decode(Page(200, russian.encode(), "text/html; charset=nosuch"))
-    html = (
-        "<table><tr><td>\u041e\u0437\u0432\u0443\u0447\u043a\u0430:</td><td>Studio</td></tr></table><script>video</script>"
-        + "<p>Audio: AC3 x</p>" * 400
+    # Only the first post, with every line of it and without menus, scripts and comments.
+    page = (
+        "<nav>Menu</nav><p>Forum</p><div class='post_body'><b>Translation:</b><br>* subtitles by <b>A</b><br>"
+        "* dubbing by <b>Studio</b> (C)<hr>Notes<script>video</script></div><div class='post_body'>Thanks!</div>"
     )
-    text = describe(Page(200, html.encode(), ""), False)
-    assert text.splitlines() == ["\u041e\u0437\u0432\u0443\u0447\u043a\u0430: Studio", "Audio: AC3 x"]
+    assert describe(Page(200, page.encode(), ""), False).splitlines() == [
+        "Translation:", "* subtitles by A", "* dubbing by Studio (C)", "Notes",
+    ]  # fmt: skip
+    # Nothing like a post: the whole page.
+    assert describe(Page(200, b"<h1>Name</h1><p>Audio: AC3</p>", ""), False) == "Name\nAudio: AC3"
+    login = b"Login <form><input type='password'></form>"
+    with pytest.raises(ServiceError, match="login"):
+        describe(Page(200, login, ""), False)
+    assert describe(Page(200, b"<div class='postbody'>Short</div>" + login, ""), False) == "Short"
+    with pytest.raises(ServiceError, match="no text"):
+        describe(Page(200, b"<div class='postbody'></div>", ""), True)
     many = "".join(f"<p>Audio {n}: AC3</p>" for n in range(1000)).encode()
-    assert len(describe(Page(200, many, ""), False)) <= 1500 and len(describe(Page(200, many, ""), True)) <= 6000
+    assert len(describe(Page(200, many, ""), False)) == 3000 and len(describe(Page(200, many, ""), True)) == 10000
+
+
+async def test_a_page_is_read_once(monkeypatch):
+    asked = []
+
+    async def fetch(address, timeout):
+        asked.append(address)
+        await asyncio.sleep(0.01)
+        return Page(403 if address == "closed" else 200, b"<p>" + b"x" * 5000 + b"</p>", "")
+
+    pages = Descriptions(fetch)
+    # At the same time, again later and in full: still one request.
+    short, _ = await asyncio.gather(*(pages.read("a", 5, False) for _ in range(2)))
+    assert len(short) == 3000 and len(await pages.read("a", 5, True)) == 5000 and asked == ["a"]
+    # A failure may pass, so it is not remembered.
+    for _ in range(2):
+        with pytest.raises(ServiceError):
+            await pages.read("closed", 5, False)
+    assert asked == ["a", "closed", "closed"]
+    monkeypatch.setattr(pages_module, "MAX_REMEMBERED", 1)
+    await pages.read("b", 5, False)
+    await pages.read("a", 5, False)
+    assert asked[3:] == ["b", "a"]
+    monkeypatch.setattr(pages_module, "REMEMBERED", 0)
+    await pages.read("b", 5, False)
+    await pages.read("b", 5, False)
+    assert asked[5:] == ["b", "b"]
 
 
 async def test_web_limits(monkeypatch):

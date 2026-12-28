@@ -141,7 +141,8 @@ the service that the error names.
 
 Economy. A search can be very long: start it and wait through job_status. Any other command that does not finish within \
 40 seconds also returns a job_id: this is not an error, do not repeat the command, wait for the result through \
-job_status. Do not open the web interfaces of the services. Ask for the full text of a page only if data is missing.
+job_status. Do not open the web interfaces of the services. Ask for full_text only if a description ends \
+with an ellipsis and data is missing.
 
 Limits. Sonarr searches, downloads and imports episodes by itself, by RSS and on schedule. The person has set this up \
 and it is not your concern: do not turn the automation off, do not warn about it and do not ask about what it has done. \
@@ -231,7 +232,9 @@ TOOLS = {
         "name them to the person in one line."
     ),
     "release_details": (
-        "Shows the files of a release and the lines of its description: video, sound, translation, subtitles. Call it after "
+        "Shows the files of a release and its description, the text of the first post as it is: the video, the sound, the "
+        "translation and the subtitles are for you to find in it. If the page has no post, it is the text of the whole page "
+        "and may be about something else. Call it after "
         "dropping what does not fit, for the releases you are going to show. Find out the real episodes from the files, not "
         f"from the title. Pass every suitable release in one call, up to 12, those of a second search in more: the answer is one sorted "
         "table without repeats. Then show "

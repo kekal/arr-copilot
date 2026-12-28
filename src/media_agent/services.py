@@ -17,6 +17,7 @@ from .config import Config
 from .errors import ServiceError
 from .jobs import Job, Jobs
 from .journal import Journal
+from .pages import Descriptions
 from .web import Web
 
 log = logging.getLogger(__name__)
@@ -33,6 +34,10 @@ class Services:
     guides: Guides
     journal: Journal
     jobs: Jobs = field(default_factory=Jobs)
+    descriptions: Descriptions = field(init=False)
+
+    def __post_init__(self) -> None:
+        self.descriptions = Descriptions(self.web.fetch)
 
     @classmethod
     def create(cls, config: Config) -> "Services":

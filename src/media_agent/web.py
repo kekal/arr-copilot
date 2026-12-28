@@ -262,5 +262,7 @@ class Web:
                     log.info("Cloudflare challenge for %s, sending to FlareSolverr", url)
                     return await flaresolverr_fetch(self._flaresolverr, url)
 
+                if response.status_code >= 400:
+                    log.warning("%s answered with code %d", shown(url), response.status_code)
                 return Page(response.status_code, content, content_type)
         raise ServiceError("Tracker", "too many redirects", "Choose another release")
