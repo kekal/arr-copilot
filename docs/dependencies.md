@@ -15,7 +15,7 @@ Checked on 27 December 2026. What was read is the code of the functions the serv
 
 **sonarr-py.** The code is generated from the API description of Sonarr and has no tests against a real service.
 
-- The model `CommandResource` loses the fields `files` and `importMode`, so `ManualImport` arrives without files. Fixed by [patches/sonarr-py](../patches/sonarr-py), checked by `test_manual_import_command_keeps_files`.
+- The model `CommandResource` loses the fields `files`, `importMode` and `seriesId`, so `ManualImport` arrives without files and `RescanSeries` scans the whole library. Fixed by [patches/sonarr-py](../patches/sonarr-py), checked by `test_manual_import_command_keeps_files`.
 - By default urllib3 silently repeats requests, PUT and DELETE included, and follows redirects together with the key. Repeats and redirects are turned off in [sonarr.py](../src/media_agent/clients/sonarr.py); reads are repeated by the server itself.
 - Strict models would reject an unfamiliar value, so reads go through the functions `*_without_preload_content`, which give the original JSON.
 - A model silently drops unfamiliar fields. Before writing settings the server checks that no field was lost.

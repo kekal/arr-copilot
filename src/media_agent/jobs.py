@@ -81,6 +81,8 @@ class Job:
                 return f"Sonarr is importing, elapsed: {passed}"
             case "joining":
                 return f"The sound is being put into the video, elapsed: {passed}"
+            case "rescanning":
+                return "The sound is joined, Sonarr is reading the files again"
             case "done":
                 return "Done"
             case "failed":

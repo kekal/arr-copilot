@@ -298,6 +298,9 @@ async def test_sound_is_joined_with_the_video_after_the_import(agent, stand, dar
         await stand.run_command("RescanSeries", seriesId=dark)
         asked = await agent.finish_or(await agent.call("join_audio", series_id=dark))
         assert [j["episode"] for j in asked["joined"]] == ["S01E10"] and "problem" not in asked
+        # Only this series is read again: a whole library takes minutes.
+        rescans = [c["body"] for c in await stand.sonarr("GET", "/command") if c["name"] == "RescanSeries"]
+        assert rescans and all(body.get("seriesId") == dark for body in rescans)
         assert "rus" in asked["joined"][0]["audio_languages"] and not path.with_suffix(".mka").exists()
         # What cannot be joined is reported and stays as it was.
         path.with_suffix(".mka").write_bytes(b"noise")

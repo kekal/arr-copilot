@@ -201,7 +201,8 @@ class SonarrClient:
 
     async def send_command(self, body: dict) -> dict:
         return await self._call(
-            "CommandApi", "create_command", read=False, command_resource=sonarr.CommandResource.from_dict(body)
+            # A field that got lost would turn "this series" into "the whole library".
+            "CommandApi", "create_command", read=False, command_resource=lossless(sonarr.CommandResource, body)
         )
 
     async def remove_queue_item(self, queue_id: int) -> None:

@@ -529,12 +529,14 @@ async def join(services: Services, job: Job, series_id: int) -> dict:
             "The script is of an older version or has no ffmpeg: the person copies the new one from the folder sonarr of this server",
         )
     # Sonarr learns the new sizes and the languages of the sound only from the disk.
+    job.update("rescanning")
     command = await sonarr.send_command({"name": "RescanSeries", "seriesId": series_id})
     for _ in range(RESCAN_SECONDS):
         if command["status"] not in ("queued", "started"):
             break
         await asyncio.sleep(1)
         command = await sonarr.command(command["id"])
+    known = command["status"] == "completed"
     files, episodes = await asyncio.gather(sonarr.episode_files(series_id), sonarr.episodes(series_id))
     changed = {f["id"]: f for f in files if f["id"] in before and f.get("size") != before[f["id"]]}
     return {
@@ -548,7 +550,12 @@ async def join(services: Services, job: Job, series_id: int) -> dict:
             if e.get("episodeFileId") in changed
         ],
         "problem": problem,
-        "hint": None if changed or problem else "No video of this series has a separate sound track beside it",
+        "hint": "The script has ended, but Sonarr is still busy and has not read the files again, so the list may be incomplete. "
+        "Look at audio_languages in series_overview in a few minutes, do not start the command again"
+        if not known
+        else None
+        if changed or problem
+        else "No video of this series has a separate sound track beside it",
     }
 
 
