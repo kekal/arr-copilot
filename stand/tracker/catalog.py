@@ -93,7 +93,7 @@ TOPICS = [
     Topic(307, f"{RUSSIAN_DARK} / redirect inside", "Redirect", [("r.mkv", 220_000)], DARK, where="jackett", page="redirect"),
     Topic(308, f"{RUSSIAN_DARK} / broken torrent", "Broken", [("b.mkv", 220_000)], DARK, where="jackett", link="broken", page="missing"),
     Topic(309, f"{RUSSIAN_DARK} / robot check", "Robot", [("robot.mkv", 215_000)], DARK, where="jackett", page="robots"),
-    # The way of RuTracker: the translation lies beside the video in a folder of the studio.
+    # A usual way: the translation lies beside the video in a folder of the studio.
     Topic(
         310, "Apart [E9-10 of 10] [RUS(ext), JAP+Sub] [WEB-DL 1080p]", "Apart [WEB-DL 1080p]",
         episodes("Apart - {:02d} [AVC].mkv", range(9, 11), "ext")

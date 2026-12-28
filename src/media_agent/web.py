@@ -5,10 +5,12 @@ import ipaddress
 import socket
 from dataclasses import dataclass
 from urllib.parse import urljoin, urlsplit
-
+import logging
 import httpx
 
 from .errors import ServiceError
+
+log = logging.getLogger(__name__)
 
 MAX_BYTES = 10 * 1024 * 1024
 MAX_REDIRECTS = 5
@@ -43,20 +45,17 @@ async def flaresolverr_fetch(service: str, url: str) -> "Page | str":
     The HTML is what the browser got after the challenge. Repeating the request with its cookies is useless:
     cf_clearance is bound to the TLS fingerprint and the User-Agent of the browser, not to httpx.
     """
-    payload = {
-        "cmd": "request.get",
-        "url": url,
-        "maxTimeout": FLARESOLVERR_TIMEOUT,
-    }
+    endpoint = f"{service}/v1"
+    payload = {"cmd": "request.get", "url": url, "maxTimeout": FLARESOLVERR_TIMEOUT}
+    log.info("FlareSolverr: asking %s for %s", endpoint, url)
     try:
         async with asyncio.timeout(FLARESOLVERR_TIMEOUT / 1000 + 10):
             async with httpx.AsyncClient() as client:
                 response = await client.post(
-                    f"{service}/v1",
-                    json=payload,
-                    headers={"Content-Type": "application/json"},
+                    endpoint, json=payload, headers={"Content-Type": "application/json"}
                 )
     except (httpx.HTTPError, TimeoutError) as error:
+        log.warning("FlareSolverr request failed: %s: %s", type(error).__name__, error)
         raise ServiceError(
             "Tracker",
             f"FlareSolverr is unavailable ({type(error).__name__})",
@@ -64,6 +63,7 @@ async def flaresolverr_fetch(service: str, url: str) -> "Page | str":
         ) from error
 
     if response.status_code != 200:
+        log.warning("FlareSolverr answered with code %d: %r", response.status_code, response.text[:200])
         raise ServiceError(
             "Tracker",
             f"FlareSolverr answered with code {response.status_code}",
@@ -73,13 +73,15 @@ async def flaresolverr_fetch(service: str, url: str) -> "Page | str":
     try:
         data = response.json()
     except ValueError as error:
+        log.warning("FlareSolverr returned no JSON: %r", response.text[:200])
         raise ServiceError(
-            "Tracker",
-            "FlareSolverr did not return JSON",
-            "Check the version of FlareSolverr",
+            "Tracker", "FlareSolverr did not return JSON", "Check the version of FlareSolverr"
         ) from error
 
     if data.get("status") != "ok":
+        log.warning(
+            "FlareSolverr did not solve the challenge for %s: %s", url, data.get("message", "unknown")
+        )
         raise ServiceError(
             "Tracker",
             f"FlareSolverr did not solve the challenge: {data.get('message', 'unknown')}",
@@ -89,13 +91,16 @@ async def flaresolverr_fetch(service: str, url: str) -> "Page | str":
     solution = data.get("solution") or {}
     final_url = solution.get("url") or ""
     if final_url.lower().startswith("magnet:"):
+        log.info("FlareSolverr: %s led to a magnet link", url)
         return final_url
 
-    return Page(
+    page = Page(
         status=solution.get("status", 200),
         content=(solution.get("response") or "").encode("utf-8"),
         content_type=(solution.get("headers") or {}).get("content-type", "text/html"),
     )
+    log.info("FlareSolverr: %s solved, status %d, %d bytes", url, page.status, len(page.content))
+    return page
 
 
 def origin(url: str) -> tuple[str, str, int | None]:
@@ -164,7 +169,11 @@ class Web:
                 content_type = response.headers.get("content-type", "")
 
                 # Cloudflare challenge: pass the request to FlareSolverr and return its HTML as is.
-                if self._flaresolverr and response.status_code in (403, 503) and looks_like_challenge(content):
+                if response.status_code in (403, 503) and looks_like_challenge(content):
+                    if not self._flaresolverr:
+                        log.warning("Cloudflare challenge for %s, but flaresolverr is not configured", url)
+                        return Page(response.status_code, content, content_type)
+                    log.info("Cloudflare challenge for %s, sending to FlareSolverr", url)
                     return await flaresolverr_fetch(self._flaresolverr, url)
 
                 return Page(response.status_code, content, content_type)

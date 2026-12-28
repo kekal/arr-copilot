@@ -44,10 +44,6 @@ The answers come from the source code of the named versions and are confirmed on
 | Where does the API key come from? | `/initialize.json` gives it without a login if the login is off for local addresses. | [UiAuthorizationHandler.cs:27](https://github.com/Sonarr/Sonarr/blob/v4.0.15.2941/src/Sonarr.Http/Authentication/UiAuthorizationHandler.cs#L27) | [test_changed_key_of_sonarr_is_picked_up](../tests/integration/test_5_server.py) |
 | What does a missing format answer? | Code 500, not 404. That is why the server looks for the record in the whole list. | [CustomFormatService.cs:45](https://github.com/Sonarr/Sonarr/blob/v4.0.15.2941/src/NzbDrone.Core/CustomFormats/CustomFormatService.cs#L45) | [test_sonarr_missing_objects](../tests/integration/test_6_libraries.py) |
 
-## Pages of RuTracker
-
-On 27 December 2026 the release pages of RuTracker answered with a Cloudflare check, and the methods of the public API of this tracker for reading releases were disabled. The server does not get around the protection: it tells the studio by the folders of the tracks (`separate_tracks`) and gives the agent the address of the page, so that the person can open it. Search and download through Jackett keep working.
-
 ## Jackett 0.24.2586
 
 | Question | Answer | Code | Test |

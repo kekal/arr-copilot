@@ -98,7 +98,7 @@ Choice. Show the suitable releases always as one table, a single release too:
 {RELEASE_TABLE}
 {RELEASE_RULES}
 Below the table write briefly only what matters for the choice: the rows are first, second and so on.
-The studio is often given away by the folders of the tracks in separate_tracks. In titles on RuTracker RUS(int) means \
+The studio is often given away by the folders of the tracks in separate_tracks. In titles RUS(int) means \
 a track inside the video file, RUS(ext) separate files next to the video. HWP means a release for old hardware \
 players: XviD of about 480p, and the server writes these values when nothing states the real ones. \
 JAP+Sub means the original Japanese sound with Russian subtitles: write both, never "not stated". The subtitles are \
