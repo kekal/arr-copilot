@@ -182,7 +182,11 @@ async def test_releases_come_as_rows_of_a_sorted_table(agent, stand, dark):
     job_id, _, found = await agent.search(dark)
     ids = [r["release_id"] for r in found]
     answer = await agent.call("release_details", job_id=job_id, release_ids=ids[:12])
-    rows = {r["title"]: r["row"] for r in answer["releases"]}
+    titles = {r["release_id"]: r["title"] for r in found}
+    rows = {titles[r["release_id"]]: r for r in answer["table"]}
+    # Every row has every column, in the same order, also when nothing is known.
+    names = ["Tracker", "Format", "Resolution", "Size", "Seeders", "Episodes", "Translation", "Subtitles"]
+    assert all(list(r["columns"]) == names and all(r["columns"].values()) for r in answer["table"])
     first = next(row for title, row in rows.items() if TOPIC in title)
     assert first["columns"]["Tracker"].startswith("[Chaos](http") and first["columns"]["Tracker"].endswith(
         "/topic/101)"
@@ -193,8 +197,18 @@ async def test_releases_come_as_rows_of_a_sorted_table(agent, stand, dark):
     order = list(rows)
     secrets = next(title for title in order if "Secrets of Winden" in title)
     assert rows[secrets]["sound_inside"] is False and "_order" not in rows[secrets]
-    heights = [int((row["columns"].get("Resolution") or "0p")[:-1]) >= 1080 for row in rows.values()]
+    known = [row["columns"]["Resolution"] for row in rows.values()]
+    heights = [r != "not stated" and int(r[:-1]) >= 1080 for r in known]
     assert heights == sorted(heights, reverse=True)
+    # The same releases opened in parts give the same table, and the server names those that are still closed.
+    job_id, _, _ = await agent.search(dark, scope="season")
+    parts = [await agent.call("release_details", job_id=job_id, release_ids=[i]) for i in ids[:12]]
+    assert [r["columns"] for r in parts[-1]["table"]] == [r["columns"] for r in answer["table"]]
+    assert len(parts[0]["table"]) == 1
+    jackett, _, there = await agent.search(dark, source="jackett", queries=[RUSSIAN_DARK])
+    one, *others = [r["release_id"] for r in there if RUSSIAN_DARK in r["title"]]
+    partly = await agent.call("release_details", job_id=jackett, release_ids=[one])
+    assert {r["release_id"] for r in partly["left_out"]} == set(others) and "Not finished" in partly["hint"]
 
 
 async def test_two_searches_give_one_table(agent, stand, dark):

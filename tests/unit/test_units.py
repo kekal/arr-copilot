@@ -29,8 +29,8 @@ from media_agent.jobs import Jobs
 from media_agent.journal import Journal
 from media_agent.main import Guard
 from media_agent.pages import Descriptions, decode, describe
-from media_agent.rows import episodes, episodes_in_title, height, row, sound_inside, video_format
-from media_agent.titles import base, from_releases, originals, search_names
+from media_agent.rows import episodes, episodes_in_title, height, row, sound_inside, video_format, without_empty
+from media_agent.titles import base, from_releases, looks_like, originals, search_names
 from media_agent.tools.logs import line
 from media_agent.tools.search import EPISODE_SUFFIX, jackett_release, match_series, merge
 from media_agent.tools.settings import difference
@@ -218,6 +218,15 @@ def test_titles_to_search_for():
     ]
 
 
+def test_releases_of_the_same_series():
+    known = ["Hello, I Am a Witch!", "Suki na Hito ni Horegusuri wo Irai sareta Majo"]
+    for title in ("X / Suki na Hito ni Horegusuri o Irai Sareta [TV]", "[G] hello i am a witch - 01-12", "Hello, I Am a Witch! S2"):
+        assert looks_like(title, known)
+    # Jackett has cut out the name.
+    assert looks_like(" E1-12 - 2026  DUB (Studio), Sub WEBDL 1080p - RUSSIAN", known) and looks_like(" / S2E1-8 - 2025 MVO", known)
+    assert not any(looks_like(t, known) for t in ("Suki na Hito", "Escape S01", "E.R. 1994", "Hello, I Am a Witcher", "")) and not looks_like("X", [""])
+
+
 def test_translated_titles_are_taken_from_releases():
     first, second = "\u0415\u0451 \u043f\u043e\u0434\u0440\u0443\u0433\u0430", "\u0415\u0451 \u0434\u0440\u0443\u0433"
     titles = [
@@ -258,9 +267,11 @@ def test_row_of_a_release():
     found = row(release, {"files": files("X.S01E{:02d}.1080p.mkv", range(1, 13)), "size": "2.7 GB"})
     assert found["columns"] == {
         "Tracker": "[T](https://t.example/1)", "Format": "H.265", "Resolution": "1080p", "Size": "2.7 GB",
-        "Episodes": "S1: 1-12",
+        "Seeders": "5", "Episodes": "S1: 1-12", "Translation": "fill in", "Subtitles": "fill in",
     }  # fmt: skip
-    assert found["sound_inside"] is True and found["seeders"] == 5
+    assert found["sound_inside"] is True
+    empty = row({"title": "X", "tracker": "T"}, {})["columns"]
+    assert list(empty) == list(found["columns"]) and list(empty.values()) == ["T", *["not stated"] * 5, *["fill in"] * 2]
     # Only a magnet link: everything comes from the title.
     magnet = row({"title": "X - S1E1-13 - 2026 DUB HEVC WEBRip 1080p", "tracker": "K", "size": "7.1 GB"}, {})
     assert magnet["columns"]["Episodes"] == "1-13, not verified" and magnet["columns"]["Tracker"] == "K"
@@ -273,6 +284,11 @@ def test_row_of_a_release():
     # An address that would break the table is not made a link.
     assert row(release | {"page": "javascript:x"}, {})["columns"]["Tracker"] == "T"
     assert row(release | {"page": "https://t.example/a|b"}, {})["columns"]["Tracker"] == "T"
+
+
+def test_an_empty_column_is_dropped():
+    rows = [{"A": "1", "B": "not stated", "C": "not stated"}, {"A": "not stated", "B": "not stated", "C": "2"}]
+    assert without_empty(rows) == [{"A": "1", "C": "not stated"}, {"A": "not stated", "C": "2"}]
 
 
 def test_order_of_releases():

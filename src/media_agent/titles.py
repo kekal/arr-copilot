@@ -12,6 +12,8 @@ SEASON_SUFFIX = re.compile(r"(?i)[\s:,-]+(s\d+|season \d+|\d+(st|nd|rd|th) seaso
 LEADING_TAGS = re.compile(r"^(\s*\[[^\]]*\])+")
 # The Japanese particle that everyone writes in their own way: "wo", "o", "o (wo)".
 PARTICLE = re.compile(r"(?i)\s+(?:wo|o)(?=\s)(?:\s*\((?:wo|o)\))?\s+")
+# Jackett may cut Cyrillic letters out of titles, and of a title in Russian only this is left: " E1-12 - 2026 DUB".
+NAMELESS = re.compile(r"(?i)^[\W_]*(s\d+|e\d+|(19|20)\d\d)\b|^[\W_]*s\d+e\d+")
 PARENTHESES = re.compile(r"\([^)]*\)")
 
 
@@ -38,6 +40,15 @@ def common_part(title: str) -> str:
     part = max(PARTICLE.split(title), key=len).strip()
     # A single word is found in too many other titles.
     return part if len(part.split()) > 1 else title
+
+
+def looks_like(title: str, known: list[str]) -> bool:
+    """Whether a release seems to be of a series with one of these titles. Another series may have the same words."""
+    # A tracker finds a release by its name, so one that came without it was found by our query.
+    if NAMELESS.match(title):
+        return True
+    words = f" {simple(title)} "
+    return any(part and f" {part} " in words for part in (simple(common_part(base(name))) for name in known))
 
 
 def known_titles(series: dict) -> list[str]:

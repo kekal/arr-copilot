@@ -26,6 +26,8 @@ HEIGHTS = (2160, 1440, 1080, 720, 576, 540, 480, 360)
 INSIDE, OUTSIDE = re.compile(r"(?i)\(int\b"), re.compile(r"(?i)\(ext\b")
 # "RAW" or "JAP+Sub" alone: the only sound is the original one.
 ORIGINAL_ONLY, TRANSLATED = re.compile(r"(?i)\braw\b|\bjap\+sub"), re.compile(r"(?i)\b(rus?|ukr?|mvo|dvo|avo|vo|dub)\b")
+# Every row has the same columns: a missing cell would shift the table.
+UNKNOWN, FOR_AGENT = "not stated", "fill in"
 # Numbers in the name of a file that are not the number of an episode.
 NOISE = re.compile(
     r"(?i)\b\d{3,4}[pi]\b|\b\d{3,4}x\d{3,4}\b|\b[xh][. ]?26[45]\b|\b(8|10)[- ]?bits?\b|\b[257]\.[01]\b|\b(19|20)\d\d\b|\b[0-9a-f]{8}\b"
@@ -104,6 +106,12 @@ def sound_inside(title: str, files_known: bool, separate_sound: bool) -> bool | 
     return True if files_known else None
 
 
+def without_empty(columns: list[dict[str, str]]) -> list[dict[str, str]]:
+    """Drop a column that says nothing in every row; one known cell keeps it for all."""
+    known = {name for cells in columns for name, value in cells.items() if value != UNKNOWN}
+    return [{name: value for name, value in cells.items() if name in known} for cells in columns]
+
+
 def row(release: dict, answer: dict) -> dict:
     """`release` is what the search gave, `answer` the files and the description. The rest is for the agent."""
     title, files = release["title"], answer.get("files") or []
@@ -122,13 +130,15 @@ def row(release: dict, answer: dict) -> dict:
     return {
         "columns": {
             "Tracker": f"[{tracker}]({link})" if link else tracker,
-            "Format": video,
-            "Resolution": f"{lines}p" if lines else None,
-            "Size": answer.get("size") or release.get("size"),
-            "Episodes": numbers,
+            "Format": video or UNKNOWN,
+            "Resolution": f"{lines}p" if lines else UNKNOWN,
+            "Size": answer.get("size") or release.get("size") or UNKNOWN,
+            "Seeders": UNKNOWN if release.get("seeders") is None else str(release["seeders"]),
+            "Episodes": numbers or UNKNOWN,
+            "Translation": FOR_AGENT,
+            "Subtitles": FOR_AGENT,
         },
         "sound_inside": sound_inside(title, bool(files), separate),
-        "seeders": release.get("seeders"),
         "_order": (
             0 if (lines or 0) >= 1080 else 1,
             {"H.265": 0, "H.264": 1}.get(video, 2),

@@ -10,22 +10,23 @@ headers and the plain words of tables, always in the same way, and keep names, n
 they are."""
 
 RELEASE_TABLE = """\
-| Tracker | Format | Resolution | Size | Episodes | Translation | Subtitles |
-| --- | --- | --- | --- | --- | --- | --- |
-| [Tracker A](https://a.example/1) | H.265 | 1080p | 2.9 GB | S1: 1-12 | Studio A, several voices, inside; original | \
+| Tracker | Format | Resolution | Size | Seeders | Episodes | Translation | Subtitles |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| [Tracker A](https://a.example/1) | H.265 | 1080p | 2.9 GB | 4 | S1: 1-12 | Studio A, several voices, inside; original | \
 Russian inside |
-| [Tracker B](https://b.example/2) | H.264 | 1080p | 10.8 GB | 1-12 | dubbing by Studio B for Company C, \
+| [Tracker B](https://b.example/2) | H.264 | 1080p | 10.8 GB | 82 | 1-12 | dubbing by Studio B for Company C, \
 separate files; original | Russian inside; signs in separate files |"""
 
 RELEASE_RULES = """\
-Take the first five columns from row.columns word for word, the link in Tracker included. Correct Episodes only when \
-the files and the library show other numbers. You fill in the last two. Translation: what the title, the \
+The server gives this table ready in the field table: every row, every column, the order; a column with no \
+data in any row is already dropped. Copy it word for word, \
+the link in Tracker included, never leave out a row or a column, and never sort or join tables yourself: the last \
+answer always has all the releases opened so far. Correct Episodes only when \
+the files and the library show other numbers. You fill in the last two columns. Translation: what the title, the \
 folders of the tracks and the description say about it, as it is written there, with every name, for example \
 "DUB (Company C)"; then which tracks there are and whether each is inside the video or in separate files. \
-Subtitles: languages and where they are. Write "not stated" in a cell you know nothing about. Drop a column in which \
-no row has anything, and add no columns of your own. Keep the order of the \
-answer: the server puts 1080p and higher first, then H.265 before H.264, then sound inside the video, then more \
-episodes, then more seeders."""
+Subtitles: languages and where they are. Write "not stated" in a cell you know nothing about, and \
+drop one of these two columns if you know nothing in every row."""
 
 SERIES_TABLE = """\
 | Series | Have | Aired | Missing |
@@ -47,7 +48,7 @@ The way of a series. Keep in mind which step you are at:
 1. series_overview: is the series there, which episodes are missing, where the earlier ones came from. No series: \
 add_series.
 2. search_start and job_status: the search.
-3. release_details: files and description of the suitable releases.
+3. release_details: files and description of every release of the season.
 4. The table of releases for the person. Stop here and wait for the choice.
 5. grab_release: the download. What was downloaded is not in the library yet.
 6. downloads: the progress. You will not learn about its end by yourself: suggest coming back to the import later.
@@ -82,19 +83,22 @@ translators invent freely and every site has a translation of its own, so never 
 Trackers usually write the original title next to the translated one: pass in queries the original title and next to \
 it one or two rare words of it: a tracker looks for all the words at once, everyone writes particles and endings in \
 their own way, and a long query loses releases. The server adds the titles known to Sonarr by itself. If little was \
-found, take a title from translated_titles.from_releases of \
-the result, which the trackers write themselves, or from from_guides, which is only a hint, and search with \
+found, take a title from translated_titles.from_releases of the result, which the trackers write themselves, or from from_guides, which is only a hint, and search with \
 source=jackett once more: some trackers write only the translation. from_guides comes from Shikimori and Wikidata, free \
 sites that must be treated with care: the server asks them by itself, once per title and only when nothing else helped. \
-Do not repeat a request in other words to get another answer from them, and never open these sites yourself. If nothing suits, search in Jackett at \
-once, without asking. A suitable release has the episodes the person needs: single episodes do not replace a whole \
-season. Drop what does not fit, then ask for the files and the description of the rest. If something suits but looks \
-doubtful, search in Jackett as well. Do not drop a release with an unfamiliar title or without one: compare the number of \
-files with the number of episodes of the season. Never leave out a doubtful release silently: put it in the table and \
-say below what the doubt is. If a season was asked for, mention single episodes \
-in one line, not in the table.
+Do not repeat a request in other words to get another answer from them, and never open these sites yourself. \
+Sonarr does not see releases with unusual titles: if it gave nothing of the season or fewer than ten releases of the \
+series, search in Jackett at once, without asking, and show both searches in one table through the field more.
 
-Choice. Show the suitable releases always as one table, a single release too:
+What to show. Drop only what belongs to another series. Everything of the series and the season the person asked for \
+goes into the table: any language, quality, studio, size, number of seeders, an incomplete season, single episodes. \
+The person chooses, not you: never leave out a release because it seems worse, is in a language the library does not \
+have or lacks an episode; say that below the table. Compare the number of files with the number of episodes of the \
+season; a release with an unfamiliar title, without one or a doubtful one is shown too, with the doubt below. Of other \
+seasons of the same series write one line below the table: how many there are and which seasons. Open the releases in \
+parts if there are many, and open those the server names in left_out.
+
+Choice. Show the releases always as one table, a single release too:
 {RELEASE_TABLE}
 {RELEASE_RULES}
 Below the table write briefly only what matters for the choice: the rows are first, second and so on.
@@ -176,7 +180,7 @@ The main points:
 - Always show series as one table from the field card: Series, Have, Aired, Missing.
 - Do not trust the numbers of seasons and episodes in titles and in the guesses of Sonarr, compare with the files and \
 the library.
-- Always show releases as one table from release_details, in its order.
+- Show every release of the season, in the ready table of release_details, with all its columns and in its order.
 - Download only what the person has chosen.
 - The person decides about replacing a file and about any doubt at the import.
 - The automation of Sonarr is not your concern.
@@ -223,7 +227,7 @@ TOOLS = {
         "queries the original title and one or two rare words of it: a long query loses releases. The server adds the titles "
         "known to Sonarr. Do not make up a translation: take it "
         "from translated_titles of the result. If Sonarr "
-        "returns nothing, the search goes on in Jackett by itself. If it returned only unsuitable releases, start a search "
+        "returns nothing, the search goes on in Jackett by itself. If it returned nothing of this season or only a few releases, start a search "
         "with source=jackett without asking. The person has named a tracker: search with source=jackett and this tracker "
         "in trackers, the ids are in sonarr_settings, section=jackett_trackers."
     ),
@@ -231,7 +235,7 @@ TOOLS = {
         "Waits for changes in a background job, a search or any long command, and returns the progress or the result. Call "
         "it with wait_seconds=40 and tell the person how a long search is going: searched_titles is what the trackers were "
         "asked for, answered is how many releases each one gave. The result is not filtered: dropping other "
-        'series, other seasons and the rest is your job. Rejections of Sonarr like "already have the episode", "Unknown '
+        'series is your job, but nothing of this one. Rejections of Sonarr like "already have the episode", "Unknown '
         'Series" or "larger than maximum allowed" do not make a release unsuitable. Trackers in warnings did not answer: '
         "name them to the person in one line."
     ),
@@ -239,9 +243,9 @@ TOOLS = {
         "Shows the files of a release and its description, the text of the first post as it is: the video, the sound, the "
         "translation and the subtitles are for you to find in it. If the page has no post, it is the text of the whole page "
         "and may be about something else. Call it after "
-        "dropping what does not fit, for the releases you are going to show. Find out the real episodes from the files, not "
-        f"from the title. Pass every suitable release in one call, up to 12, those of a second search in more: the answer is one sorted "
-        "table without repeats. Then show "
+        "dropping other series, for every release of this series and season, whatever its language and quality. Find out the real episodes from the files, not "
+        "from the title. Up to 12 releases in one call, those of a second search in more. The field table has all the "
+        "releases opened so far in these searches, sorted and without repeats, so after the last part show "
         f"the person this table and wait for the choice:\n{RELEASE_TABLE}\n{RELEASE_RULES}"
     ),
     "grab_release": (
