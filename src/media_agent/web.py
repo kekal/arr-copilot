@@ -13,13 +13,93 @@ from .errors import ServiceError
 MAX_BYTES = 10 * 1024 * 1024
 MAX_REDIRECTS = 5
 HEADERS = {"User-Agent": "Mozilla/5.0 (compatible)", "Accept-Language": "ru,en;q=0.8"}
-
+FLARESOLVERR_URL = "http://172.17.0.1:8191/v1"
+FLARESOLVERR_TIMEOUT = 60000  # миллисекунды, maxTimeout для FlareSolverr
+CHALLENGE_MARKERS = (
+    "just a moment",
+    "checking your browser",
+    "cf-challenge",
+    "cf-turnstile",
+    "g-recaptcha",
+    "h-captcha",
+)
 
 @dataclass(frozen=True)
 class Page:
     status: int
     content: bytes
     content_type: str
+    
+
+def looks_like_challenge(content: bytes) -> bool:
+    """Похоже ли содержимое на страницу challenge от Cloudflare."""
+    text = content[:4096].decode("utf-8", "ignore").lower()
+    return any(marker in text for marker in CHALLENGE_MARKERS)
+
+
+async def flaresolverr_fetch(url: str) -> "Page | str":
+    """Отправить запрос в FlareSolverr и вернуть готовую страницу или magnet-ссылку.
+
+    Возвращённый HTML — это результат, полученный браузером после прохождения challenge.
+    Повторно отправлять запрос с полученными cookie бессмысленно: cf_clearance привязан
+    к TLS-отпечатку и User-Agent браузера, а не к httpx.
+    """
+    payload = {
+        "cmd": "request.get",
+        "url": url,
+        "maxTimeout": FLARESOLVERR_TIMEOUT,
+    }
+    try:
+        async with asyncio.timeout(FLARESOLVERR_TIMEOUT / 1000 + 10):
+            async with httpx.AsyncClient() as client:
+                response = await client.post(
+                    FLARESOLVERR_URL,
+                    json=payload,
+                    headers={"Content-Type": "application/json"},
+                )
+    except (httpx.HTTPError, TimeoutError) as error:
+        raise ServiceError(
+            "Tracker",
+            f"FlareSolverr недоступен ({type(error).__name__})",
+            "Проверьте, что FlareSolverr запущен на 172.17.0.1:8191",
+        ) from error
+
+    if response.status_code != 200:
+        raise ServiceError(
+            "Tracker",
+            f"FlareSolverr ответил кодом {response.status_code}",
+            "Повторите позже или выберите другой релиз",
+        )
+
+    try:
+        data = response.json()
+    except ValueError as error:
+        raise ServiceError(
+            "Tracker",
+            "FlareSolverr вернул не JSON",
+            "Проверьте версию FlareSolverr",
+        ) from error
+
+    if data.get("status") != "ok":
+        raise ServiceError(
+            "Tracker",
+            f"FlareSolverr не решил challenge: {data.get('message', 'unknown')}",
+            "Повторите позже или выберите другой релиз",
+        )
+
+    solution = data.get("solution") or {}
+    final_url = solution.get("url") or ""
+    if final_url.lower().startswith("magnet:"):
+        return final_url
+
+    return Page(
+        status=solution.get("status", 200),
+        content=(solution.get("response") or "").encode("utf-8"),
+        content_type=(solution.get("headers") or {}).get("content-type", "text/html"),
+    )
+
+
+
 
 
 def origin(url: str) -> tuple[str, str, int | None]:
@@ -83,5 +163,12 @@ class Web:
                     if size > MAX_BYTES:
                         raise ServiceError("Tracker", "the answer is larger than 10 MB", "Choose another release")
                     chunks.append(chunk)
-                return Page(response.status_code, b"".join(chunks), response.headers.get("content-type", ""))
+                content = b"".join(chunks)
+                content_type = response.headers.get("content-type", "")
+
+                # Cloudflare challenge: передать запрос в FlareSolverr и вернуть его HTML как есть.
+                if response.status_code in (403, 503) and looks_like_challenge(content):
+                    return await flaresolverr_fetch(url)
+
+                return Page(response.status_code, content, content_type)
         raise ServiceError("Tracker", "too many redirects", "Choose another release")

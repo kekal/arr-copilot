@@ -14,13 +14,14 @@ RELEASE_TABLE = """\
 | --- | --- | --- | --- | --- | --- | --- |
 | [Tracker A](https://a.example/1) | H.265 | 1080p | 2.9 GB | S1: 1-12 | Studio A, several voices, inside; original | \
 Russian inside |
-| [Tracker B](https://b.example/2) | H.264 | 1080p | 10.8 GB | 1-12 | Studio B, separate files; original | Russian, \
-separate files |"""
+| [Tracker B](https://b.example/2) | H.264 | 1080p | 10.8 GB | 1-12 | dubbing by Studio B for Company C, \
+separate files; original | Russian inside; signs in separate files |"""
 
 RELEASE_RULES = """\
 Take the first five columns from row.columns word for word, the link in Tracker included. Correct Episodes only when \
-the files and the library show other numbers. You fill in the last two. Translation: who translated and how (dubbing, \
-several voices, one voice), which tracks there are and whether each is inside the video or in separate files. \
+the files and the library show other numbers. You fill in the last two. Translation: what the title, the \
+folders of the tracks and the description say about it, as it is written there, with every name, for example \
+"DUB (Company C)"; then which tracks there are and whether each is inside the video or in separate files. \
 Subtitles: languages and where they are. Write "not stated" in a cell you know nothing about. Drop a column in which \
 no row has anything, and add no columns of your own. Keep the order of the \
 answer: the server puts 1080p and higher first, then H.265 before H.264, then sound inside the video, then more \
@@ -97,9 +98,14 @@ Below the table write briefly only what matters for the choice: the rows are fir
 The studio is often given away by the folders of the tracks in separate_tracks. In titles on RuTracker RUS(int) means \
 a track inside the video file, RUS(ext) separate files next to the video. HWP means a release for old hardware \
 players: XviD of about 480p, and the server writes these values when nothing states the real ones. \
-Warn about sound in separate files before the choice: it will not be inside the video, import_files will ask Sonarr to put the tracks next to the episodes and \
-will tell which ones fit. Mention a release without video in one line, not in the \
-table.
+JAP+Sub means the original Japanese sound with Russian subtitles: write both, never "not stated". The subtitles are \
+inside the video unless separate_tracks has a folder with them; a folder of signs only translates the inscriptions \
+for the dubbing and is not these subtitles.
+Warn about sound in separate files before the choice: it will not be inside the video, import_files will ask Sonarr \
+to put the tracks next to the episodes and will tell which ones fit. Mention a release without video in one line, not \
+in the table.
+Do not interpret the translation: no guesses whether it is official, and nothing carried over from another release. If \
+the page of a release could not be read, say below the table that the translation may be described there in more detail.
 If the title, the description and the files contradict each other, believe the files and write about the difference \
 below the table. A quality below the profile of the series does not prevent the download and the import, but warn about \
 it. Download only what the person has chosen, and name the real episodes of the release. If the person has named the \
