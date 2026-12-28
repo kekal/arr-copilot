@@ -237,8 +237,7 @@ class Web:
                     cached = _cached_clearance(host)
                     if cached:
                         cookie, agent = cached
-                        log.info("Cloudflare challenge for %s, retrying with cached clearance", url)
-                        _drop_clearance(host)
+                        log.info("Cloudflare challenge for %s, retrying with cached clearance", shown(url))
                         # One retry with the cached cookie and the user agent that solved it.
                         async with self._client.stream(
                             "GET", url, timeout=None,
@@ -255,11 +254,13 @@ class Web:
                                 chunks2.append(chunk)
                             content2 = b"".join(chunks2)
                             if retry.status_code not in (403, 503) or not looks_like_challenge(content2):
-                                log.info("FlareSolverr: cached clearance worked for %s", url)
+                                log.info("FlareSolverr: cached clearance worked for %s", shown(url))
                                 return Page(retry.status_code, content2, retry.headers.get("content-type", ""))
-                        log.info("FlareSolverr: cached clearance rejected for %s, re-solving", url)
+                        # The clearance was rejected: drop it and solve again.
+                        _drop_clearance(host)
+                        log.info("FlareSolverr: cached clearance rejected for %s, re-solving", shown(url))
 
-                    log.info("Cloudflare challenge for %s, sending to FlareSolverr", url)
+                    log.info("Cloudflare challenge for %s, sending to FlareSolverr", shown(url))
                     return await flaresolverr_fetch(self._flaresolverr, url)
 
                 if response.status_code >= 400:
