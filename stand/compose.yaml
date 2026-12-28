@@ -57,6 +57,8 @@ services:
       JACKETT_URL: http://172.17.0.1:19117
       JACKETT_API_KEY: ""
       JACKETT_URL_FOR_SONARR: ""
+      # The stand has no such service: pages behind a challenge stay unread.
+      FLARESOLVERR_URL: ""
       QBITTORRENT_URL: http://172.17.0.1:18080
       QBITTORRENT_USERNAME: admin
       QBITTORRENT_PASSWORD: adminadmin
