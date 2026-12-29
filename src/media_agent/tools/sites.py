@@ -28,13 +28,14 @@ def register(mcp: MCPServer, services: Services) -> None:
             address, saved = services.cookies.put(site, cookie)
         except ServiceError as error:
             return services.answer(error.payload(), is_error=True)
+        kept = bool(services.cookies.header(address))
         # What a guest saw is not worth remembering any more.
         services.descriptions.forget(address)
         return services.answer(
             {
                 "site": address,
-                "state": "kept" if cookie.strip() else "forgotten",
+                "state": "kept" if kept else "forgotten",
                 "survives_a_restart": saved,
-                "hint": "Call release_details again for the releases of this site" if cookie.strip() else None,
+                "hint": "Call release_details again for the releases of this site" if kept else None,
             }
         )

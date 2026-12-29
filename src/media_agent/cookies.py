@@ -11,16 +11,17 @@ from .compact import Redactor
 from .errors import ServiceError
 
 log = logging.getLogger(__name__)
-PAIR = re.compile(r"[!#$%&'*+.^_`|~\w-]+=[\x21-\x3a\x3c-\x7e ]*", re.ASCII)
+# Brackets are not allowed by the standard, but PHP sites use them: "phpbb[uid]=5".
+PAIR = re.compile(r"[!#$%&'*+.^_`|~\w\[\]-]+=[\x21-\x3a\x3c-\x7e ]*", re.ASCII)
 
 
 def site_of(address: str) -> str:
     """"site.example" and "https://site.example/page?id=1" are the same site: scheme, name and port."""
-    parts = urlsplit(address if "://" in address else f"https://{address}")
     try:
+        parts = urlsplit(address if "://" in address else f"https://{address}")
         port = parts.port
     except ValueError:
-        port = None
+        return ""
     if parts.scheme not in ("http", "https") or not parts.hostname:
         return ""
     default = {"http": 80, "https": 443}[parts.scheme]
@@ -47,8 +48,12 @@ class Cookies:
         return {"Cookie": cookie} if cookie else {}
 
     def put(self, address: str, cookie: str) -> tuple[str, bool]:
-        """Keep the cookie, or forget it if it is empty. Returns the site and whether this survives a restart."""
+        """Keep the cookie, or forget it if it is empty. Returns the site and whether this survives a restart.
+
+        A bare name does not tell how the pages are opened, so then the cookie is for http and for https.
+        """
         site = site_of(address.strip())
+        sites = [site] if "://" in address else [site, site_of(f"http://{address.strip()}")]
         if not site:
             raise ServiceError("Server", "this is not an address of a site", "Pass the address of the release page")
         cookie = re.sub(r"(?i)^cookie:\s*", "", cookie.strip()).strip("; ")
@@ -57,10 +62,15 @@ class Cookies:
             raise ServiceError(
                 "Server", "this is not a cookie", "The value looks like name=value; name2=value2, all of it in one line"
             )
-        if cookie:
-            self._known[site] = cookie
-        else:
-            self._known.pop(site, None)
+        if not cookie:
+            # Taken back means nowhere, whichever way it was given.
+            name = site.partition("://")[2]
+            sites = [f"http://{name}", f"https://{name}"]
+        for each in sites:
+            if cookie:
+                self._known[each] = cookie
+            else:
+                self._known.pop(each, None)
         return site, self._save()
 
     def _hide(self, cookie: str) -> None:

@@ -49,7 +49,9 @@ class Services:
     @classmethod
     def create(cls, config: Config) -> "Services":
         redactor = Redactor()
-        redactor.add(config.mcp_token, config.qbittorrent_password)
+        redactor.add(config.mcp_token)
+        # No answer is built from the password, and it may be a word that a path of a file has.
+        redactor.add_for_logs(config.qbittorrent_password)
         cookies = Cookies(redactor, Path(config.state_folder) / "cookies.json" if config.state_folder else None)
         return cls(
             config=config,
@@ -67,6 +69,7 @@ class Services:
                 (config.sonarr_url, config.jackett_url, config.jackett_url_for_sonarr, config.qbittorrent_url),
                 config.flaresolverr_url,
                 cookies,
+                config.internal_sites,
             ),
         )
 
@@ -95,16 +98,29 @@ class Services:
         return CallToolResult(content=[TextContent(type="text", text=self.redactor.dumps(value))], is_error=is_error)
 
     async def run(
-        self, ctx: Context, kind: str, work: Callable[[Job], Awaitable[Any]], key: Any = None
+        self,
+        ctx: Context,
+        kind: str,
+        work: Callable[[Job], Awaitable[Any]],
+        key: Any = None,
+        arguments: Any = None,
     ) -> CallToolResult:
-        """Run a command; after 40 seconds it goes on in the background under a job_id."""
-        job, _ = self.jobs.start(kind, work, key)
+        """Run a command; after 40 seconds it goes on in the background under a job_id.
+
+        `key` is what two commands must not do at the same time, `arguments` everything else they were asked for.
+        """
+        try:
+            job, _ = self.jobs.start(kind, work, key, arguments)
+        except ServiceError as error:
+            return self.answer(error.payload(), is_error=True)
         await self.jobs.wait(job, self.config.command_wait, reporter(ctx))
         if job.finished is None:
+            job.shown = True
             return self.answer(
                 {**job.progress(), "hint": "The command goes on, wait for the result through job_status"}
             )
-        self.jobs.discard(job)
+        if not job.shown:
+            self.jobs.discard(job)
         if job.error:
             return self.answer({**job.error.payload(), "warnings": job.warnings}, is_error=True)
         return self.answer(job.result)

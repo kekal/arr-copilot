@@ -50,6 +50,8 @@ services:
 
   media-agent:
     extends: {file: ../compose.yaml, service: media-agent}
+    # A name of its own: the image of the real server on this machine must stay as it is.
+    image: media-agent-stand
     container_name: media-agent-stand
     ports: !override ["18765:8765"]
     environment: &agent
@@ -62,6 +64,8 @@ services:
       JACKETT_URL_FOR_SONARR: ""
       # The stand has no such service: pages behind a challenge stay unread.
       FLARESOLVERR_URL: ""
+      # The invented tracker is inside the network, real ones are not.
+      INTERNAL_SITES: http://172.17.0.1:18000
       QBITTORRENT_URL: http://172.17.0.1:18080
       QBITTORRENT_USERNAME: admin
       QBITTORRENT_PASSWORD: adminadmin
@@ -72,7 +76,7 @@ services:
 
   # The same server with short timeouts and a category of its own.
   impatient:
-    image: media-agent
+    image: media-agent-stand
     environment:
       <<: *agent
       SONARR_SEARCH_TIMEOUT: 4

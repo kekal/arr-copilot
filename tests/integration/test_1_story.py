@@ -104,6 +104,14 @@ async def test_e_next_episode_of_the_same_topic(agent, stand, dark):
     await stand.waiting(download_id)
 
     one = await agent.call("pending_imports", download_id=download_id)
+    # A file the library has as another episode is asked about, not imported.
+    known = one["size_matches"][0]["path"]
+    skipped = [f["path"] for f in one["to_import"] if f["path"] != known]
+    twice = await agent.fail(
+        "import_files", download_id=download_id, series_id=dark, items=[{"path": known, "episode_ids": [episodes[4]]}],
+        skip_paths=skipped,
+    )  # fmt: skip
+    assert twice["doubts"][0]["path"] == known and "of this very size" in twice["doubts"][0]["doubt"]
     assert len(one["to_import"]) == 5 and len(one["size_matches"]) == 4
     assert one["hint"] == "Files that match by size: 4 of 5. New files: 1"
     matched = {m["path"]: m["episodes"] for m in one["size_matches"]}
@@ -151,6 +159,9 @@ async def test_h_anime_five_files_in_one_command(agent, stand, bebop):
     before = set(await stand.torrents())
     await agent.call("grab_release", job_id=job_id, release_id=release["release_id"], episode_ids=episodes,
                      quality="Bluray-1080p", languages=["Russian", "Japanese"])  # fmt: skip
+    grabbed = await stand.sonarr("GET", "/history/series", params={"seriesId": bebop, "eventType": 1})
+    assert {r["quality"]["quality"]["name"] for r in grabbed} == {"Bluray-1080p"}
+    assert {tuple(sorted(x["name"] for x in r["languages"])) for r in grabbed} == {("Japanese", "Russian")}
     download_id = (set(await stand.torrents()) - before).pop().upper()
     await stand.waiting(download_id)
     one = await agent.call("pending_imports", download_id=download_id, series_id=bebop, season=1)

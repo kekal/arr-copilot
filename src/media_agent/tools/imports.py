@@ -12,9 +12,12 @@ from pydantic import BaseModel, Field
 
 from .. import facts, instructions
 from ..cards import card, cards
+from ..clients.qbittorrent import File
 from ..errors import ServiceError
 from ..jobs import Job
-from ..pending import WAITING, table
+from ..pending import WAITING, state, table
+from ..rows import season_and_episodes
+from ..selection import belongs
 from ..services import Services
 from ..torrent import AUDIO, SUBTITLES, Torrent
 from .grab import check_episodes, language_objects, quality_object
@@ -27,6 +30,8 @@ IMPORT_TIMEOUT = 2 * 60 * 60
 SCRIPT = "join-audio.sh"
 JOIN_TIMEOUT = 2 * 60 * 60
 RESCAN_SECONDS = 120
+# The script takes every request it finds, so two series at once would get the answers of each other.
+_joining = asyncio.Lock()
 
 DownloadId = Annotated[str, Field(min_length=1, description="download_id from pending_imports")]
 
@@ -74,6 +79,10 @@ def register(mcp: MCPServer, services: Services) -> None:
         allow_replace: Annotated[
             bool, Field(description="Replace files of another size. Sonarr will delete the old files")
         ] = False,
+        doubts_settled: Annotated[
+            bool,
+            Field(description="Only after a refusal with the field doubts, when the person has answered about every one of them"),
+        ] = False,
         skip_paths: Annotated[
             list[str] | None,
             Field(description="Files the person decided not to import. Those that match by size need not be listed"),
@@ -86,9 +95,12 @@ def register(mcp: MCPServer, services: Services) -> None:
             ctx,
             "import_files",
             lambda job: run_import(
-                services, job, download_id, series_id, items, allow_replace, remove_from_queue, skip_paths or []
+                services, job, download_id, series_id, items, allow_replace, remove_from_queue, skip_paths or [], doubts_settled
             ),
             key=download_id.upper(),
+            arguments=(
+                series_id, [i.model_dump() for i in items], allow_replace, remove_from_queue, skip_paths, doubts_settled,
+            ),
         )
 
     @tool("join_audio", ToolAnnotations(read_only_hint=False, destructive_hint=False, idempotent_hint=True))
@@ -180,10 +192,10 @@ async def pending_one(
     )
     records = [r for r in queue if same_download(r, download_id)]
     guess = queue_guess(records)
-    pages = await facts.comment_pages(services, [download_id])
-    page = pages.get(download_id) or next(
-        (r["data"]["nzbInfoUrl"] for r in history if (r.get("data") or {}).get("nzbInfoUrl")), None
-    )
+    # The page recorded at the grab is certain, a comment may hold any address.
+    page = next((r["data"]["nzbInfoUrl"] for r in history if (r.get("data") or {}).get("nzbInfoUrl")), None)
+    if page is None:
+        page = (await facts.comment_pages(services, [download_id])).get(download_id)
     result: dict[str, Any] = {
         "download_id": download_id.upper(),
         "title": records[0].get("title") if records else None,
@@ -192,9 +204,17 @@ async def pending_one(
         "sonarr_guess": guess,
         "to_import": [import_fact(item) for item in sorted(items, key=lambda i: i["path"])],
     }
-    result["separate_tracks"] = await separate_tracks(services, download_id)
+    try:
+        files = await torrent_files(services, download_id)
+        tracks = Torrent("", tuple((f.name, f.size) for f in files or [] if f.wanted), None).summary()["separate_tracks"]
+        result["separate_tracks"] = tracks
+    except ServiceError as error:
+        result["problem"] = (
+            f"qBittorrent {error.reason}. Whether the files are complete and which separate tracks there are is not known, "
+            f"so nothing can be imported now. {error.next_step}"
+        )
     if description:
-        result |= await page_description(services, page, full_text=False)
+        result |= await page_description(services, page, full_text=True)
     if not items:
         result["problem"] = await why_empty(services, download_id, records)
     guessed_series = [i["series"]["id"] for i in items if i.get("series")]
@@ -244,28 +264,59 @@ async def pending_one(
     return result
 
 
-async def track_plan(services: Services, download_id: str, paths: list[str]) -> dict | None:
+async def torrent_files(services: Services, download_id: str) -> list[File] | None:
+    """Every file of the download; None when it is not in qBittorrent any more. Other failures are not silent."""
+    try:
+        return await services.qbittorrent.all_files(download_id)
+    except ServiceError as error:
+        if error.status == 404:
+            return None
+        raise
+
+
+def file_of(path: str, files: list[File]) -> File | None:
+    """The file of the torrent behind a path of Sonarr, which may see the folder under another address."""
+    path = path.replace("\\", "/")
+    return max((f for f in files if path == f.name or path.endswith(f"/{f.name}")), key=lambda f: len(f.name), default=None)
+
+
+async def track_plan(services: Services, files: list[File], paths: list[str], inner: bool = True) -> dict | None:
     """Which separate tracks Sonarr is to copy next to the imported video; None when the release has none.
 
-    Sonarr copies a track when its name begins with the name of the video. It does not report the result.
+    Sonarr copies a track when its name begins with the name of the video or states the same season and episode. It looks in
+    the folder of the video and, with `inner`, in the folders inside it, and does not report the result.
     """
-    try:
-        files = await services.qbittorrent.files(download_id)
-    except ServiceError:
-        return None
-    tracks = [PurePosixPath(name) for name, _ in files if PurePosixPath(name).suffix.lower() in AUDIO | SUBTITLES]
+    tracks = [
+        path for f in files if f.wanted and (path := PurePosixPath(f.name)).suffix.lower() in AUDIO | SUBTITLES
+    ]
     if not tracks:
         return None
     settings = await services.sonarr.media_management()
     allowed = {f".{e.strip(' .').lower()}" for e in (settings.get("extraFileExtensions") or "").split(",")}
     if not settings.get("importExtraFiles"):
         allowed = set()
-    copied, crowded = [], False
+    copied, crowded, foreign = [], False, {}
     for path in paths:
         video = PurePosixPath(path.replace("\\", "/")).stem.lower()
-        own = [t for t in tracks if t.suffix.lower() in allowed and t.name.lower().startswith(video)]
+        stated = season_and_episodes(video)
+        fits = {t for t in tracks if belongs(t.name.lower(), video) or (stated and season_and_episodes(t.stem) == stated)}
+        source = file_of(path, files)
+        folder = PurePosixPath(source.name).parent if source else None
+        # For Sonarr "10.mka" also begins with "1".
+        taken = [
+            t
+            for t in tracks
+            if t.suffix.lower() in allowed
+            and (t in fits or t.name.lower().startswith(video))
+            and folder is not None
+            and (t.is_relative_to(folder) if inner else t.parent == folder)
+        ]
+        own = [t for t in taken if t in fits]
+        if len(own) < len(taken):
+            foreign[path] = [str(t) for t in taken if t not in own]
         copied += own
-        crowded |= len([t for t in own if t.suffix.lower() in AUDIO]) > 1
+        kinds = [t.suffix.lower() for t in own if t.suffix.lower() in AUDIO]
+        crowded |= len(set(kinds)) < len(kinds)
     left = len(set(tracks) - set(copied))
     hints = []
     if copied:
@@ -287,16 +338,8 @@ async def track_plan(services: Services, download_id: str, paths: list[str]) -> 
         "for_library": [t.name for t in copied],
         "left_in_download": left,
         "hint": ". ".join(hints),
+        "foreign": foreign,
     }
-
-
-async def separate_tracks(services: Services, download_id: str) -> list[dict]:
-    """Sound and subtitles that lie beside the video: Sonarr says nothing about them."""
-    try:
-        files = await services.qbittorrent.files(download_id)
-    except ServiceError:
-        return []  # Not from qBittorrent or already gone; the import does not depend on it.
-    return Torrent("", tuple(files), None).summary()["separate_tracks"]
 
 
 def import_fact(item: dict) -> dict:
@@ -334,7 +377,9 @@ async def run_import(
     allow_replace: bool,
     remove_after: bool,
     skip_paths: list[str],
+    doubts_settled: bool,
 ) -> dict:
+    """Everything is decided before the first file is sent. What is not clear is refused with the names of the files."""
     sonarr = services.sonarr
     download_id = download_id.upper()
     offered = {i["path"]: i for i in await sonarr.manual_import(download_id)}
@@ -347,10 +392,34 @@ async def run_import(
             "Server", "the release has no such files", "Copy path from pending_imports unchanged", paths=unknown
         )
     paths = [i.path for i in items]
+    if both := sorted({*paths} & {*skip_paths}):
+        raise ServiceError(
+            "Server",
+            "the same files are in items and in skip_paths, nothing was imported",
+            "Ask the person whether to import them, then name every file once",
+            paths=both,
+        )
     wanted = [e for i in items for e in dict.fromkeys(i.episode_ids)]
     if len(set(paths)) < len(paths) or len(set(wanted)) < len(wanted):
         raise ServiceError("Server", "a file or an episode is named twice", "Each episode needs exactly one file")
+    try:
+        torrent = await torrent_files(services, download_id)
+    except ServiceError as error:
+        raise ServiceError(
+            error.service,
+            f"{error.reason}. Nobody can tell whether the files are complete, nothing was imported",
+            error.next_step,
+        ) from error
+    partial = [p for p in paths if (f := file_of(p, torrent or [])) and (f.progress < 1 or not f.wanted)]
+    if partial:
+        raise ServiceError(
+            "Server",
+            "these files are not downloaded completely, nothing was imported",
+            "Look at the progress in downloads with hash and import them later",
+            paths=partial,
+        )
     await sonarr.series_by_id(series_id)
+    every = await sonarr.episodes(series_id)
     episodes = {e["id"]: e for e in await check_episodes(services, series_id, wanted)}
     library = {f["id"]: f for f in await sonarr.episode_files(series_id)}
     sizes = await facts.imported_sizes(services, series_id)
@@ -365,27 +434,58 @@ async def run_import(
             undecided=sorted(undecided),
         )
 
-    to_send, same, conflicts = [], [], []
+    def held(file: dict) -> list[dict]:
+        return [e for e in every if e.get("episodeFileId") == file["id"]]
+
+    to_send, same, conflicts, replaced = [], [], [], []
+    doubts = [
+        doubt(p, "the torrent in qBittorrent has no such file, so nobody can tell where it is from and whether it is complete")
+        for p in paths
+        if torrent is not None and file_of(p, torrent) is None
+    ]
     for item in items:
         size = offered[item.path].get("size")
         old = [library[f] for f in {episodes[e].get("episodeFileId") for e in item.episode_ids} if f in library]
         numbers = [episode_number(episodes[e]) for e in item.episode_ids]
-        if allow_replace or not old:
-            to_send.append(item)
-        elif (
+        equal = (
             len(old) == 1
             and facts.same_size(size, old[0], sizes)
             and all(episodes[e].get("episodeFileId") for e in item.episode_ids)
-        ):
+        )
+        if equal and not allow_replace:
             same.append(item.path)
-        else:
-            conflicts.append(
-                {
-                    "path": item.path,
-                    "size_bytes": size,
-                    "episodes": numbers,
-                    "library": [{"file": f.get("relativePath"), "size_bytes": f.get("size")} for f in old],
-                }
+            continue
+        about = [
+            {"file": f.get("relativePath"), "size_bytes": f.get("size"), "episodes": [episode_number(e) for e in held(f)]}
+            for f in old
+        ]
+        if old and not allow_replace:
+            conflicts.append({"path": item.path, "size_bytes": size, "episodes": numbers, "library": about})
+            continue
+        to_send.append(item)
+        replaced += [{**old_file, "replaced_by": item.path} for old_file in about]
+        if equal:
+            doubts.append(
+                doubt(
+                    item.path,
+                    f"the library already has this very file as {', '.join(numbers)}. An import puts it there anew, without "
+                    "the sound that was joined later. If that is not wanted, leave the file out of items",
+                )
+            )
+        lost = [episode_number(e) for f in old for e in held(f) if e["id"] not in wanted]
+        if lost:
+            doubts.append(
+                doubt(item.path, f"the file it replaces also holds {', '.join(lost)}: they will be left without a file")
+            )
+        twins = [
+            episode_number(e)
+            for f in library.values()
+            if f not in old and facts.same_size(size, f, sizes)
+            for e in held(f)
+        ]
+        if twins:
+            doubts.append(
+                doubt(item.path, f"named as {', '.join(numbers)}, but the library has a file of this very size as {', '.join(twins)}")
             )
     if conflicts:
         raise ServiceError(
@@ -394,14 +494,39 @@ async def run_import(
             "Ask the person. With allow_replace=true Sonarr will delete the old files",
             conflicts=conflicts,
         )
+    plan = await track_plan(services, torrent or [], [i.path for i in to_send]) if to_send else None
+    foreign = plan.pop("foreign") if plan else {}
+    for path, tracks in foreign.items():
+        doubts.append(
+            doubt(
+                path,
+                f"Sonarr takes tracks for this video by the beginning of the name, so it would also take {', '.join(tracks)}, "
+                "which belong to other episodes, and the sound of another episode may get into the library. With "
+                "doubts_settled=true the release is imported without the tracks from its inner folders; those that lie "
+                "right beside the video will still be mixed up",
+            )
+        )
+    if doubts and not doubts_settled:
+        raise ServiceError(
+            "Server",
+            "not everything is clear, nothing was imported",
+            "Tell the person about every one of doubts and ask what to do. After the answer correct items, or repeat with "
+            "doubts_settled=true if the person agrees with all of them",
+            doubts=doubts,
+        )
+    if foreign and (plan := await track_plan(services, torrent or [], [i.path for i in to_send], inner=False)):
+        # The person has agreed to go without the inner folders.
+        plan.pop("foreign")
 
-    plan: dict | None = None
     imported: list[ImportItem] = []
     failed: list[str] = []
     if to_send:
-        plan = await track_plan(services, download_id, [i.path for i in to_send])
         files = [await file_body(services, offered[i.path], i, series_id, download_id) for i in to_send]
-        if plan:
+        if foreign:
+            # With a name that it can read Sonarr would look into the inner folders all the same.
+            for body in files:
+                body["folderName"] = None
+        elif plan:
             # Sonarr looks for tracks in the inner folders, like "RUS Sound [Studio]", only when it can read the name
             # of the release. A whole season is named, because the name of one episode would be saved as the scene name.
             for item, body in zip(to_send, files, strict=True):
@@ -422,8 +547,9 @@ async def run_import(
         ],
         "already_in_library": sorted([*same, *(set(offered) - {*paths, *skip_paths})]),
         "not_imported": failed,
+        "replaced_files": [f for f in replaced if f["replaced_by"] not in failed],
         "separate_tracks": plan if imported else None,
-        "skipped": sorted(set(skip_paths) - set(paths)),
+        "skipped": sorted(set(skip_paths)),
         # The state after the import: what is there now and what is still missing.
         "series": (await cards(services, [await sonarr.series_by_id(series_id)]))[0],
     }
@@ -439,6 +565,10 @@ async def run_import(
     return result
 
 
+def doubt(path: str, text: str) -> dict:
+    return {"path": path, "doubt": text}
+
+
 def episode_number(episode: dict) -> str:
     return f"S{episode['seasonNumber']:02d}E{episode['episodeNumber']:02d}"
 
@@ -449,7 +579,7 @@ async def file_body(services: Services, offered: dict, item: ImportItem, series_
         "folderName": offered.get("folderName"),
         "seriesId": series_id,
         "episodeIds": list(dict.fromkeys(item.episode_ids)),
-        "quality": await quality_object(services, item.quality) if item.quality else offered.get("quality"),
+        "quality": await quality_object(services, item.quality, offered.get("quality")) if item.quality else offered.get("quality"),
         "languages": await language_objects(services, item.languages) if item.languages else offered.get("languages"),
         "releaseGroup": item.release_group or offered.get("releaseGroup"),
         "indexerFlags": offered.get("indexerFlags") or 0,
@@ -477,6 +607,11 @@ async def send_import(services: Services, files: list[dict]) -> str:
 
 
 async def join(services: Services, job: Job, series_id: int) -> dict:
+    async with _joining:
+        return await join_series(services, job, series_id)
+
+
+async def join_series(services: Services, job: Job, series_id: int) -> dict:
     """Ask the script inside the container of Sonarr to join the tracks: only it has the files and ffmpeg."""
     sonarr = services.sonarr
     series = await sonarr.series_by_id(series_id)
@@ -527,7 +662,8 @@ async def join(services: Services, job: Job, series_id: int) -> dict:
             break
         await asyncio.sleep(1)
         command = await sonarr.command(command["id"])
-    known = command["status"] == "completed"
+    busy = command["status"] in ("queued", "started")
+    read = busy or command["status"] == "completed"
     files, episodes = await asyncio.gather(sonarr.episode_files(series_id), sonarr.episodes(series_id))
     changed = {f["id"]: f for f in files if f["id"] in before and f.get("size") != before[f["id"]]}
     return {
@@ -541,12 +677,15 @@ async def join(services: Services, job: Job, series_id: int) -> dict:
             if e.get("episodeFileId") in changed
         ],
         "problem": problem,
-        "hint": "The script has ended, but Sonarr is still busy and has not read the files again, so the list may be incomplete. "
+        "hint": "The script has ended, but Sonarr could not read the files again, so the list may be incomplete. The cause is in "
+        "the log: logs with source=sonarr. The person can press Refresh & Scan of the series in Sonarr"
+        if not read
+        else "The script has ended, but Sonarr is still busy and has not read the files again, so the list may be incomplete. "
         "Look at audio_languages in series_overview in a few minutes, do not start the command again"
-        if not known
+        if busy
         else None
         if changed or problem
-        else "No video of this series has a separate sound track beside it",
+        else "No video of this series has a separate sound track beside it that could be joined",
     }
 
 
@@ -569,7 +708,7 @@ async def remove_one(services: Services, download_id: str, settle: bool = False)
         if not records:
             return "the record was removed" if settle else "no record in the queue"
     if records[0].get("status") != "completed":
-        return "still downloading, the record was kept"
+        return f"not downloaded yet, state: {state(records)}. The record was kept"
     if not any(r.get("seriesId") for r in records) and not any(
         r["eventType"] == facts.IMPORTED for r in await sonarr.download_history(download_id)
     ):

@@ -8,8 +8,20 @@ from typing import Any
 # A null here is an answer in itself: the file list is unknown.
 KEEP_NULL = {"files"}
 # And an empty list here says that nothing was found.
-KEEP_EMPTY = {"releases", "downloads", "items", "library", "wanted", "lines"}
-SECRET_PARAMS = re.compile(r"(?i)\b(jackett_apikey|apikey|api_key|passkey)=[^&\s\"'<>]+")
+KEEP_EMPTY = {"releases", "downloads", "items", "library", "wanted", "lines", "files"}
+# Both sides of a changed setting: "nothing" is a value too.
+KEEP_ALL = {"old", "new"}
+SECRET_PARAMS = re.compile(
+    r"(?i)\b(jackett_apikey|apikey|api_key|passkey|torrent_pass|authkey|auth_key|rsskey|uk)=[^&\s\"'<>]+"
+)
+# Only for logs, where a wrong guess spoils no address: trackers put personal keys into the path as well,
+# /announce/0123456789abcdef0123456789abcdef.
+KEY_IN_PATH = re.compile(r"(?<=/)[0-9a-fA-F]{32}(?=[/?\s\"']|$)")
+KEY_IN_TEXT = re.compile(
+    r"(?i)\b(password|passwd|api_?key|passkey|torrent_pass|authkey|auth_key|rsskey|token)(\"?\s*[=:]\s*\"?)[^\s&\"'<>]+"
+)
+# These values have spaces inside, so they last to the end of the line.
+COOKIE_IN_TEXT = re.compile(r"(?i)\b(cookie|set-cookie|authorization)(\"?\s*[=:]\s*\"?)[^\"'<>\r\n]+")
 
 
 def clean(value: Any) -> Any:
@@ -18,7 +30,9 @@ def clean(value: Any) -> Any:
         result = {}
         for key, item in value.items():
             item = clean(item)
-            if item is None and key in KEEP_NULL:
+            if key in KEEP_ALL:
+                result[key] = item
+            elif item is None and key in KEEP_NULL:
                 result[key] = None
             elif item == [] and key in KEEP_EMPTY:
                 result[key] = []
@@ -35,10 +49,22 @@ class Redactor:
 
     def __init__(self) -> None:
         self._secrets: set[str] = set()
+        self._log_secrets: set[str] = set()
 
     def add(self, *secrets: str | None) -> None:
         # Very short values would also hit ordinary words.
         self._secrets.update(s for s in secrets if s and len(s) >= 6)
+
+    def add_for_logs(self, secret: str) -> None:
+        if len(secret) >= 6:
+            self._log_secrets.add(secret)
+
+    def log_text(self, value: str) -> str:
+        """For texts of logs, our own and those of the services: everything that looks like a key is hidden."""
+        value = self.text(value)
+        for secret in self._log_secrets:
+            value = value.replace(secret, "***")
+        return COOKIE_IN_TEXT.sub(r"\1\2***", KEY_IN_TEXT.sub(r"\1\2***", KEY_IN_PATH.sub("***", value)))
 
     def text(self, value: str) -> str:
         for secret in self._secrets:
@@ -64,7 +90,7 @@ class RedactingFormatter(logging.Formatter):
         self._redactor = redactor
 
     def format(self, record: logging.LogRecord) -> str:
-        return self._redactor.text(super().format(record))
+        return self._redactor.log_text(super().format(record))
 
 
 def human_size(size: int | None) -> str | None:

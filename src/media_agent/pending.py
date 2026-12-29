@@ -15,38 +15,72 @@ from .torrent import VIDEO
 
 PARALLEL = 4
 WAITING = {"importPending", "importBlocked"}
+WAITS = "waits for an import"
 NOTHING = "nothing"
+# After every value that rests on a season Sonarr has only supposed, or on numbers that can be read in two ways.
+GUESS = ", not verified"
+
+
+def by_bare_numbers(
+    numbers: set[int], episodes: list[dict], season: int | None, certain: bool
+) -> tuple[dict[int, dict], bool]:
+    """Episodes for numbers without a season, and whether there is only one way to read them.
+
+    They are read all together: either within the season or, as anime often is, through all seasons. When the season is
+    certain, a reading that leads to another one is wrong.
+    """
+    within = {e["episodeNumber"]: e for e in episodes if e["seasonNumber"] == season}
+    through = {
+        e["absoluteEpisodeNumber"]: e
+        for e in episodes
+        if e.get("absoluteEpisodeNumber") and (e["seasonNumber"] == season if certain else e["seasonNumber"] > 0)
+    }
+    ways = [{way[n]["id"] for n in numbers} for way in (within, through) if numbers <= way.keys()]
+    if not ways:
+        # Not everything fits: show what the season has, the rest is not recognised.
+        return {n: within[n] for n in numbers & within.keys()}, False
+    chosen = within if numbers <= within.keys() else through
+    return {n: chosen[n] for n in numbers}, all(way == ways[0] for way in ways)
 
 
 def find_episodes(
-    files: list[dict], episodes: list[dict], imported: dict[str, list[int]], season: int | None
-) -> tuple[dict[str, list[dict]], int]:
-    """The episodes of every file, and how many files were not recognised.
+    files: list[dict], episodes: list[dict], imported: dict[str, list[int]], season: int | None, certain: bool = True
+) -> tuple[dict[str, list[dict]], int, bool]:
+    """The episodes of every file, how many files were not recognised, and whether the episodes are more than a guess.
 
-    What was imported from this very release is certain. For the rest there are only the numbers in the names.
+    What was imported from this very release is certain. For the rest there are only the numbers in the names, and
+    `certain` tells whether the season was named by somebody or only supposed by Sonarr.
     """
     by_id = {e["id"]: e for e in episodes}
     numbers = numbers_of(files)
     if season is None:
         seasons = {e["seasonNumber"] for e in episodes if e["seasonNumber"] > 0}
         season = next(iter(seasons)) if len(seasons) == 1 else None
+        certain = season is not None
     found: dict[str, list[dict]] = {}
-    unknown = 0
     for file in files:
-        name = file["name"]
-        own = [by_id[i] for path, ids in imported.items() if path.endswith(f"/{name}") for i in ids if i in by_id]
-        if not own and name in numbers:
-            named, number = numbers[name]
-            wanted = season if named is None else named
-            own = [e for e in episodes if e["seasonNumber"] == wanted and e["episodeNumber"] == number]
-            # Anime is often numbered through all seasons.
-            if not own and named is None:
-                own = [e for e in episodes if e.get("absoluteEpisodeNumber") == number and e["seasonNumber"] == season]
+        own = [by_id[i] for path, ids in imported.items() if path.endswith(f"/{file['name']}") for i in ids if i in by_id]
+        if own:
+            found[file["name"]] = own
+    left = {name: read for name, read in numbers.items() if name not in found}
+    bare = {n for named, read in left.values() if named is None for n in read}
+    known, one_way = by_bare_numbers(bare, episodes, season, certain) if bare else ({}, True)
+    for name, (named, read) in left.items():
+        if named is None:
+            own = [known[n] for n in read if n in known]
+        else:
+            own = [e for e in episodes if e["seasonNumber"] == named and e["episodeNumber"] in read]
         if own:
             found[name] = own
-        elif name in numbers or (not numbers and file in main_files(files)):
-            unknown += 1
-    return found, unknown
+    unknown = sum(f["name"] not in found for f in main_files(files))
+    return found, unknown, not known or (certain and one_way)
+
+
+def season_by_size(files: list[dict], episodes: list[dict], library: list[dict], sizes: dict[int, int]) -> int | None:
+    """The season of the library files that the release has too: worth more than any guess."""
+    same = {f["id"] for f in library for file in files if facts.same_size(file["size_bytes"], f, sizes)}
+    seasons = {e["seasonNumber"] for e in episodes if e.get("episodeFileId") in same}
+    return seasons.pop() if len(seasons) == 1 else None
 
 
 def cells(
@@ -57,17 +91,25 @@ def cells(
     imported: dict[str, list[int]],
     season: int | None,
     expected: list[int],
+    certain: bool = True,
 ) -> dict[str, str]:
-    """`files` are those of the torrent, `expected` the numbers Sonarr supposes, for a list of files nobody knows."""
-    found, unknown = find_episodes(files, episodes, imported, season)
+    """`files` are those of the torrent, `expected` the numbers Sonarr supposes, for a list of files nobody knows.
+
+    `certain` is false when the season is only a guess of Sonarr.
+    """
+    if not certain and (proved := season_by_size(files, episodes, library, sizes)) is not None:
+        # A pack of several seasons has the files of one of them too: then its numbers do not all fit there.
+        bare = {n for named, read in numbers_of(files).values() if named is None for n in read}
+        season, certain = proved, len(by_bare_numbers(bare, episodes, proved, True)[0]) == len(bare)
+    found, unknown, sure = find_episodes(files, episodes, imported, season, certain)
     own_files = {f["id"]: f for f in library}
     in_release = {e["id"]: e for own in found.values() for e in own}
     supposed = not in_release and not files
     if supposed:
         in_release = {e["id"]: e for e in episodes if e["seasonNumber"] == season and e["episodeNumber"] in expected}
     listed = by_season(list(in_release.values()))
-    if supposed and listed:
-        listed += ", not verified"
+    if (supposed or not sure) and listed:
+        listed += GUESS
     if unknown:
         listed = "; ".join(filter(None, [listed, f"not recognised: {plural(unknown, 'file')}"]))
 
@@ -83,8 +125,11 @@ def cells(
         past = [e for ids in imported.values() for e in episodes if e["id"] in ids]
         return {
             "In release": listed or UNKNOWN,
-            "In library": by_season([e for e in episodes if e.get("episodeFileId") in own_files and e["seasonNumber"] == season])
-            or (NOTHING if season is not None else UNKNOWN),
+            "In library": (
+                by_season([e for e in episodes if e.get("episodeFileId") in own_files and e["seasonNumber"] == season])
+                or (f"S{season}: {NOTHING}" if season is not None else UNKNOWN)
+            )
+            + ("" if certain or season is None else GUESS),
             "New": UNKNOWN,
             "Overwrites": UNKNOWN,
             "Imported": f"yes, {by_season(past)}" if past else "no",
@@ -103,6 +148,8 @@ def cells(
         overwrites = "; ".join(f"{of(ids)}, {text}" for text, ids in parts if ids) or NOTHING
         done = "no" if not taken else "yes" if taken == set(in_release) and not unknown else f"partly, {of(taken)}"
         # What was imported from here and is not in the library any more.
+        if not sure:
+            new, overwrites = new + GUESS, overwrites + GUESS
         gone = taken - same
         for ids, text in ((gone & have, "later replaced by another release"), (gone - have, "later deleted from the library")):
             if ids:
@@ -119,13 +166,20 @@ def cells(
 
 def state(records: list[dict]) -> str:
     if any(r.get("trackedDownloadState") in WAITING and r.get("status") == "completed" for r in records):
-        return "waits for an import"
+        return WAITS
+    status, trouble = records[0].get("status"), records[0].get("errorMessage")
     size, left = records[0].get("size") or 0, records[0].get("sizeleft") or 0
+    done = f", {int((size - left) * 100 / size)}%" if size else ""
     if records[0].get("trackedDownloadState") == "importing":
         return "importing"
     if records[0].get("trackedDownloadState") in ("failed", "failedPending"):
         return "failed"
-    return f"downloading, {int((size - left) * 100 / size)}%" if size else "downloading"
+    if status in ("paused", "queued"):
+        return status + done
+    if status not in (None, "downloading", "completed"):
+        # Sonarr also says "warning" about an ordinary download without seeders, so its words are shown.
+        return f"does not move{done}" + (f": {trouble}" if trouble else "")
+    return "downloading" + done
 
 
 async def table(services: Services, queue: list[dict]) -> tuple[list[dict], str | None]:
@@ -206,24 +260,26 @@ async def table(services: Services, queue: list[dict]) -> tuple[list[dict], str 
             about_series, episodes, library, sizes = series[item["series_id"]]
             # The season named at the grab is worth more than the one Sonarr reads in the title.
             seasons = {e["seasonNumber"] for e in episodes if e["id"] in item["grabbed"]}
-            season = seasons.pop() if len(seasons) == 1 else season
+            certain = len(seasons) == 1
+            season = seasons.pop() if certain else season
             columns = {"Series": about_series["title"], "Russian title": russian.get(about_series["id"]) or UNKNOWN}
-            facts_of = cells(item["files"], episodes, library, sizes, item["imported"], season, guess)
+            facts_of = cells(item["files"], episodes, library, sizes, item["imported"], season, guess, certain)
         else:
             columns["Series"] += " (not recognised by Sonarr)"
         columns = {k: v.replace("|", "/") for k, v in columns.items()}
         columns["Release"] = ", ".join(filter(None, [link(item["tracker"], page), size])) or UNKNOWN
+        now = state(records).replace("|", "/")
         rows.append(
             {
                 "download_id": item["id"],
                 "series_id": item["series_id"],
-                "columns": columns | {"State": state(records)} | facts_of,
-                "waiting": state(records) == "waits for an import",
+                "columns": columns | {"State": now} | facts_of,
+                "waiting": now == WAITS,
             }
         )
     # What needs a decision goes first, releases of one series stay together, those with new episodes above the others.
     rows.sort(
-        key=lambda r: (not r["waiting"], r["columns"]["Series"].casefold(), r["columns"]["New"] in (NOTHING, UNKNOWN))
+        key=lambda r: (not r["waiting"], r["columns"]["Series"].casefold(), r["columns"]["New"].removesuffix(GUESS) in (NOTHING, UNKNOWN))
     )
     if all(r["waiting"] for r in rows):
         for r in rows:

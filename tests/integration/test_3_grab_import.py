@@ -70,7 +70,7 @@ async def test_magnet(agent, stand, dark):
     await stand.refresh_queue()
     pending = await agent.call("pending_imports")
     assert pending["not_ready"] == 1 and "importing: 1" in pending["hint"]
-    assert "downloading" in next(d["columns"]["State"] for d in pending["table"] if d["download_id"] == grabbed["hash"].upper())
+    assert "does not move: " in next(d["columns"]["State"] for d in pending["table"] if d["download_id"] == grabbed["hash"].upper())
 
 
 async def test_category_from_the_settings_of_the_server(impatient, stand, dark):
@@ -107,17 +107,26 @@ async def test_unrecognised_title_and_replacement(agent, stand, dark):
     # A file nobody has decided about stops the import.
     open_question = await agent.fail("import_files", **base, items=[{"path": paths[1], "episode_ids": [episodes[1]]}])
     assert open_question["undecided"] == [paths[0], *paths[2:]]
-    base["skip_paths"] = paths
-    refused = await agent.fail("import_files", **base, items=replacement)
+    everything = base
+
+    def rest_of(items):
+        """The files that are not imported by this command are named too."""
+        return everything | {"skip_paths": [p for p in paths if p not in {i["path"] for i in items}]}
+
+    both = await agent.fail("import_files", **base, items=replacement, skip_paths=paths)
+    assert both["paths"] == [paths[0]] and "skip_paths" in both["error"]
+    refused = await agent.fail("import_files", **rest_of(replacement), items=replacement)
     assert refused["conflicts"][0]["library"][0]["size_bytes"] == old and await size() == old
     # One bad file stops the whole command: nothing is imported by halves.
-    await agent.fail("import_files", **base, items=[*replacement, {"path": paths[1], "episode_ids": [episodes[1]]}])
+    halves = [*replacement, {"path": paths[1], "episode_ids": [episodes[1]]}]
+    await agent.fail("import_files", **rest_of(halves), items=halves)
     assert (await agent.call("series_overview", series_id=dark, season=2)).get("files") in (None, [])
 
     replaced = await agent.finish_or(
-        await agent.call("import_files", **base, items=replacement, allow_replace=True, remove_from_queue=False)
+        await agent.call("import_files", **rest_of(replacement), items=replacement, allow_replace=True, remove_from_queue=False)
     )
     assert len(replaced["imported"]) == 1 and await size() != old
+    assert [(f["size_bytes"], f["episodes"]) for f in replaced["replaced_files"]] == [(old, ["S01E01"])]
 
     for items, reason in (
         ([{"path": "/etc/passwd", "episode_ids": [first]}], "no such files"),
@@ -127,14 +136,23 @@ async def test_unrecognised_title_and_replacement(agent, stand, dark):
         ),
         ([{"path": paths[1], "episode_ids": [999999]}], "do not belong"),
     ):
-        assert reason in (await agent.fail("import_files", **base, items=items))["error"]
+        assert reason in (await agent.fail("import_files", **rest_of(items), items=items))["error"]
 
     rest = [{"path": p, "episode_ids": [e]} for p, e in zip(paths, episodes, strict=True)]
-    result = await agent.finish_or(await agent.call("import_files", **base, items=rest[:5], remove_from_queue=False))
+    # The first file is already in the library, as an episode of another season.
+    stopped = await agent.fail("import_files", **rest_of(rest[:5]), items=rest[:5], remove_from_queue=False)
+    assert [d["path"] for d in stopped["doubts"]] == [paths[0]] and "S01E01" in stopped["doubts"][0]["doubt"]
+    assert (await agent.call("series_overview", series_id=dark, season=2)).get("files") in (None, [])
+    result = await agent.finish_or(
+        await agent.call("import_files", **rest_of(rest[:5]), items=rest[:5], remove_from_queue=False, doubts_settled=True)
+    )
     assert len(result["imported"]) == 5 and "queue" not in result
-    same = await agent.call("import_files", **base, items=rest[:1], remove_from_queue=False)
+    same = await agent.call("import_files", **rest_of(rest[:1]), items=rest[:1], remove_from_queue=False)
     assert same["already_in_library"] == [paths[0]] and not same.get("imported")
-    result = await agent.finish_or(await agent.call("import_files", **base, items=rest[5:]))
+    # The same file over itself is hardly what anybody wants.
+    stopped = await agent.fail("import_files", **rest_of(rest[1:2]), items=rest[1:2], allow_replace=True)
+    assert "this very file" in stopped["doubts"][0]["doubt"]
+    result = await agent.finish_or(await agent.call("import_files", **rest_of(rest[5:]), items=rest[5:]))
     assert len(result["imported"]) == 3
     await stand.refresh_queue()
     assert download_id not in {r.get("downloadId") for r in await stand.queue()}
@@ -164,7 +182,7 @@ async def test_partial_import_is_reported(agent, stand, bebop):
     await stand.rename_episodes(False)
     try:
         repeat = {
-            "skip_paths": paths,
+            "skip_paths": paths[:1],
             "download_id": download_id,
             "series_id": bebop,
             "allow_replace": True,
@@ -225,6 +243,8 @@ async def test_separate_tracks_follow_the_video(agent, stand, dark, enabled):
     result = await agent.finish_or(
         await agent.call(
             "import_files", download_id=grabbed["hash"], series_id=dark, allow_replace=True,
+            # The second time the library already has these files.
+            doubts_settled=enabled,
             items=[
                 {"path": f["path"], "episode_ids": [e]}
                 for f, e in zip(one["to_import"], await episode_ids(agent, dark, 1, (9, 10)), strict=True)
@@ -232,9 +252,11 @@ async def test_separate_tracks_follow_the_video(agent, stand, dark, enabled):
         )
     )  # fmt: skip
     assert len(result["imported"]) == 2
+    assert "foreign" not in (result["separate_tracks"] or {})
     tracks = result["separate_tracks"]
     files = await stand.sonarr("GET", "/episodefile", params={"seriesId": dark})
     videos = [Path(f["path"]) for f in files if f["size"] in {i["size_bytes"] for i in one["to_import"]}]
+    assert len(videos) == 2
     beside = sorted(p.suffix for v in videos for p in v.parent.iterdir() if p.stem == v.stem and p != v)
     if enabled:
         assert len(tracks["for_library"]) == 4 and tracks["left_in_download"] == 1
@@ -298,11 +320,12 @@ async def test_sound_is_joined_with_the_video_after_the_import(agent, stand, dar
         path.write_bytes(Path(items[0]["path"]).read_bytes())
         path.with_suffix(".mka").write_bytes(Path(items[0]["path"]).with_suffix(".mka").read_bytes())
         await stand.run_command("RescanSeries", seriesId=dark)
+        earlier = {c["id"] for c in await stand.sonarr("GET", "/command")}
         asked = await agent.finish_or(await agent.call("join_audio", series_id=dark))
         assert [j["episode"] for j in asked["joined"]] == ["S01E10"] and "problem" not in asked
         # Only this series is read again: a whole library takes minutes.
-        rescans = [c["body"] for c in await stand.sonarr("GET", "/command") if c["name"] == "RescanSeries"]
-        assert rescans and all(body.get("seriesId") == dark for body in rescans)
+        ours = [c["body"] for c in await stand.sonarr("GET", "/command") if c["name"] == "RescanSeries" and c["id"] not in earlier]
+        assert ours and all(body.get("seriesId") == dark for body in ours)
         assert "rus" in asked["joined"][0]["audio_languages"] and not path.with_suffix(".mka").exists()
         # What cannot be joined is reported and stays as it was.
         path.with_suffix(".mka").write_bytes(b"noise")
@@ -352,6 +375,12 @@ async def test_a_part_first_and_the_rest_later(agent, stand, dark):
     more = await agent.call("choose_files", hash=download, switch_on=["Portion - 07.mkv"])
     assert [f["name"] for f in more["files"]] == names[:2] and more["percent"] < 100 and "download_id" in more["hint"]
     assert download in {d["hash"] for d in (await agent.call("downloads"))["downloads"]}
+    # An unfinished file is never imported.
+    six_and_seven = [{"path": seen["Portion - 06.mkv"].replace("06", "07"), "episode_ids": [seven]}]
+    early = await agent.fail("import_files", **base, items=six_and_seven)
+    assert "nothing was imported" in early["error"] or "no such files" in early["error"]
+    kept = await agent.call("remove_from_queue", download_ids=[download])
+    assert "The record was kept" in kept["queue"][download.upper()] or "no record" in kept["queue"][download.upper()]
     # There is nobody to download from here: put the file in place and let qBittorrent find it.
     (folder / "Portion - 07.mkv").write_bytes(seventh)
     await stand.recheck(download)
@@ -370,6 +399,13 @@ async def test_a_part_first_and_the_rest_later(agent, stand, dark):
     await agent.fail("choose_files", hash="a" * 40, switch_on=["x.mkv"])
 
 
+async def test_a_part_needs_a_video(agent, stand, dark):
+    job_id, _, found = await agent.search(dark, source="jackett", queries=["Portion"])
+    release_id = topic(found, "Portion")["release_id"]
+    failed = await agent.fail("grab_release", job_id=job_id, release_id=release_id, only_files=["Sound/Portion - 06.mka"])
+    assert "names no video" in failed["error"] and len(failed["files"]) == 3
+
+
 async def test_a_magnet_link_is_not_downloaded_in_part(agent, stand, dark):
     job_id, _, found = await agent.search(dark, source="jackett", queries=[RUSSIAN_DARK])
     magnet = topic(found, "magnet")["release_id"]
@@ -386,6 +422,13 @@ async def test_a_part_through_sonarr(agent, stand, dark):
         "grab_release", job_id=job_id, release_id=release_id, episode_ids=sixth, only_files=["slice 06.mkv"]
     )
     assert part["status"] == "sent" and len(part["files"]) == 1 and len(part["files_off"]) == 2 and "problem" not in part
+    # Asked for another part, the server leaves the one chosen before.
+    seventh = await episode_ids(agent, dark, 2, [7])
+    again = await agent.call(
+        "grab_release", job_id=job_id, release_id=release_id, episode_ids=seventh, only_files=["slice 07.mkv"]
+    )
+    now = await agent.call("downloads", hash=part["hash"])
+    assert again["status"] == "already_exists" and [f["name"].split("/")[-1] for f in now["files"]] == ["slice 06.mkv"]
 
 
 async def test_unknown_download(agent, stand, dark):

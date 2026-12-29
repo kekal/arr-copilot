@@ -76,6 +76,7 @@ def register(mcp: MCPServer, services: Services) -> None:
             "grab_release",
             lambda job: grab(services, job_id, release_id, episode_ids or [], quality, languages, only_files or []),
             key=(job_id, release_id),
+            arguments=(episode_ids, quality, languages, only_files),
         )
 
     @tool("choose_files", ToolAnnotations(read_only_hint=False, destructive_hint=False, idempotent_hint=True))
@@ -129,6 +130,7 @@ def register(mcp: MCPServer, services: Services) -> None:
             "add_series",
             lambda job: add(services, tvdb_id, quality_profile, root_folder, monitor, series_type),
             key=tvdb_id,
+            arguments=(quality_profile, root_folder, monitor, series_type),
         )
 
 
@@ -150,13 +152,16 @@ async def grab(
     if not episode_ids:
         raise ServiceError("Server", "a release from Sonarr needs episode_ids", "Pass all real episodes of the release")
     episodes = await check_episodes(services, found.series_id, episode_ids)
+    if only_files and release.hash and (known := await services.qbittorrent.find(release.hash)):
+        # Files chosen for it earlier must not be switched off.
+        return already_there(known, await sonarr_category(services))
     body = {
         "guid": release.raw["guid"],
         "indexerId": release.raw["indexerId"],
         "shouldOverride": True,
         "seriesId": found.series_id,
         "episodeIds": list(dict.fromkeys(episode_ids)),
-        "quality": await quality_object(services, quality) if quality else release.raw["quality"],
+        "quality": await quality_object(services, quality, release.raw["quality"]) if quality else release.raw["quality"],
         "languages": await language_objects(services, languages) if languages else release.raw["languages"],
     }
     answer = {
@@ -174,7 +179,10 @@ async def grab(
     else:
         return await leave_only(services, release, only_files, answer)
     again, _ = services.jobs.start(
-        "regrab", lambda job: regrab(services, job, found, release, body, answer, only_files), (job_id, release_id)
+        "regrab",
+        lambda job: regrab(services, job, found, release, body, answer, only_files),
+        (job_id, release_id),
+        (episode_ids, quality, languages, only_files),
     )
     return {"job_id": again.id, "hint": "The result is out of date, searching again. Wait through job_status"}
 
@@ -218,7 +226,14 @@ async def check_files(services: Services, release: Release, only_files: list[str
             "downloads with hash shows the files",
         )
     release.hash = torrent.hash or release.hash
-    find_files([name for name, _ in torrent.files], only_files)
+    names = [name for name, _ in torrent.files]
+    if not any(kind(names[i], VIDEO) for i in find_files(names, only_files)):
+        raise ServiceError(
+            "Server",
+            "only_files names no video, nothing was downloaded",
+            "Name the video files, their separate tracks are added by themselves",
+            files=[name for name in names if kind(name, VIDEO)][:50],
+        )
 
 
 async def leave_only(services: Services, release: Release, only_files: list[str], answer: dict) -> dict:
@@ -251,9 +266,13 @@ async def change_files(services: Services, torrent_hash: str, switch_on: list[st
     if not files:
         raise ServiceError("qBittorrent", "has not got the list of files yet", "Repeat in a minute")
     names = [f.name for f in files]
-    on, off = (with_tracks(names, find_files(names, asked)) for asked in (switch_on, switch_off))
-    if on & off:
+    named_on, named_off = find_files(names, switch_on), find_files(names, switch_off)
+    if named_on & named_off:
         raise ServiceError("Server", "the same file is in switch_on and in switch_off", "Name every file once")
+    on = with_tracks(names, named_on) - named_off
+    stay = {i for i, f in enumerate(files) if (f.wanted or i in named_on) and kind(names[i], VIDEO)} - named_off
+    # A track may belong to several videos: it goes only with the last of them, or when it is named itself.
+    off = named_off | (with_tracks(names, named_off) - with_tracks(names, stay) - named_on)
     left = ({i for i, f in enumerate(files) if f.wanted} - off) | on
     if not any(kind(names[i], VIDEO) for i in left):
         raise ServiceError(
@@ -285,7 +304,8 @@ async def files_fact(services: Services, torrent_hash: str) -> dict:
     files = await services.qbittorrent.all_files(torrent_hash)
     summary = Torrent("", tuple((f.name, f.size) for f in files if f.wanted), None).summary()
     off = [f.name for f in files if not f.wanted]
-    return {**summary, "files": summary["files"] or None, "files_off": sorted(off)}
+    # Nothing at all is a magnet link that has not got its list; a torrent without video has an empty one.
+    return {**summary, "files": summary["files"] if files else None, "files_off": sorted(off)}
 
 
 async def check_episodes(services: Services, series_id: int, episode_ids: list[int]) -> list[dict]:
@@ -300,11 +320,13 @@ async def check_episodes(services: Services, series_id: int, episode_ids: list[i
     return [known[i] for i in dict.fromkeys(episode_ids)]
 
 
-async def quality_object(services: Services, name: str) -> dict:
+async def quality_object(services: Services, name: str, now: dict | None) -> dict:
+    """The quality by its name. That the file is a repack or a second version is a mark of its own and stays."""
     qualities = [d["quality"] for d in await services.sonarr.quality_definitions()]
     for item in qualities:
         if item["name"].casefold() == name.casefold():
-            return {"quality": item, "revision": {"version": 1, "real": 0, "isRepack": False}}
+            revision = (now or {}).get("revision") or {"version": 1, "real": 0, "isRepack": False}
+            return {"quality": item, "revision": revision}
     raise ServiceError(
         "Sonarr", f"has no quality '{name}'", "Choose a name from the list", options=[q["name"] for q in qualities]
     )
@@ -356,18 +378,7 @@ async def grab_jackett(services: Services, release: Release, only_files: list[st
         if torrent_hash is None:
             raise ServiceError("Tracker", "the magnet link has no hash of version 1", "Choose another release")
     if known := await services.qbittorrent.find(torrent_hash):
-        return {
-            "status": "already_exists",
-            **download_fact(known),
-            "category": known.get("category"),
-            "hint": "The torrent is already in qBittorrent, nothing was added"
-            + (" and its files were not changed, see choose_files" if only_files else "")
-            + (
-                ""
-                if known.get("category") == category
-                else f". Its category is not '{category}', Sonarr does not see it"
-            ),
-        }
+        return already_there(known, category)
     added = await services.qbittorrent.add(source, torrent_hash, category)
     if added is None:
         raise ServiceError(
@@ -389,6 +400,16 @@ async def grab_jackett(services: Services, release: Release, only_files: list[st
         "are not kept: name them at the import through pending_imports and import_files",
     }
     return await leave_only(services, release, only_files, answer)
+
+
+def already_there(torrent: dict, category: str) -> dict:
+    note = "" if torrent.get("category") == category else f". Its category is not '{category}', Sonarr does not see it"
+    return {
+        "status": "already_exists",
+        **download_fact(torrent),
+        "category": torrent.get("category"),
+        "hint": f"The torrent is already in qBittorrent, nothing was added and its files were not changed, see choose_files{note}",
+    }
 
 
 def download_fact(torrent: dict) -> dict:

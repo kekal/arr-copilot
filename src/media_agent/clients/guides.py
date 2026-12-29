@@ -46,6 +46,9 @@ class Site:
                 response = await client.get(f"{self.url}{path}", params=params)
                 response.raise_for_status()
                 answer = response.json()
+                if isinstance(answer, dict) and "error" in answer:
+                    # Wikidata reports its errors with code 200.
+                    raise ValueError("an error instead of an answer")
                 self._free_at = time.monotonic() + self._pause
             except (httpx.HTTPError, ValueError) as error:
                 log.warning(

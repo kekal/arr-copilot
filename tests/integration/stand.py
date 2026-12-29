@@ -126,9 +126,6 @@ class Stand:
         response = await self.docker.get(f"/containers/{self.container(name)}/logs", params={"stdout": 1, "stderr": 1})
         return response.content.decode("utf-8", "replace")
 
-    async def disk_changes(self, name: str) -> list:
-        return (await self.docker.get(f"/containers/{self.container(name)}/changes")).json() or []
-
     async def run(self, name: str, *command: str) -> str:
         """Run a program inside a container of the stand and return what it has printed."""
         body = {"Cmd": command, "AttachStdout": True, "AttachStderr": True, "Tty": True}
@@ -149,6 +146,7 @@ class Stand:
     async def set_up(self) -> None:
         """Configure the services like at home; does nothing on the second call."""
         self.sonarr_key = (await until(self._sonarr_key, 90))["apiKey"]
+        await until(self._jackett_answers, 90)
         await until(self._log_in, 60)
         preferences = {
             "save_path": "/data/downloads",
@@ -191,6 +189,9 @@ class Stand:
             f"{QBITTORRENT}/api/v2/auth/login", data={"username": "admin", "password": "adminadmin"}
         )
         return answer.text == "Ok."
+
+    async def _jackett_answers(self):
+        return (await self.http.get(f"{JACKETT}/UI/Login")).status_code < 400
 
     async def _set_up_jackett(self) -> None:
         async with httpx.AsyncClient(follow_redirects=True, timeout=30, base_url=JACKETT) as client:

@@ -63,10 +63,13 @@ def same_size(size: int | None, file: dict, imported: dict[int, int]) -> bool:
 
 def page_key(url: str) -> str:
     """One page can be written with http or https, www, a trailing slash, an anchor."""
-    parts = urlsplit(url)
-    host = (parts.hostname or "").removeprefix("www.")
-    port = f":{parts.port}" if parts.port not in (None, 80, 443) else ""
-    return f"{host}{port}{parts.path.rstrip('/')}?{urlencode(sorted(parse_qsl(parts.query)))}"
+    try:
+        parts = urlsplit(url)
+        host = (parts.hostname or "").removeprefix("www.")
+        port = f":{parts.port}" if parts.port not in (None, 80, 443) else ""
+    except ValueError:
+        return url  # Strangers write anything into a comment; a broken address is equal only to itself.
+    return f"{host}{port}{parts.path.rstrip('/')}?{urlencode(sorted(parse_qsl(parts.query, keep_blank_values=True)))}"
 
 
 async def comment_pages(services: Services, download_ids: list[str]) -> dict[str, str]:
@@ -134,19 +137,23 @@ async def previous_sources(services: Services, series_id: int) -> dict[str, set[
     sources: dict[str, set[int]] = {}
     with_page: set[str] = set()
     by_download: dict[str, set[int]] = {}
+    latest: dict[str, str] = {}
     for record in history:
         data = record.get("data") or {}
         download_id = (record.get("downloadId") or "").lower()
         season = {seasons[record["episodeId"]]} if record.get("episodeId") in seasons else set()
         if download_id:
             by_download.setdefault(download_id, set()).update(season)
+            latest[download_id] = max(latest.get(download_id, ""), record.get("date") or "")
         for key in (download_id, (data.get("torrentInfoHash") or "").lower()):
             if key:
                 sources.setdefault(key, set()).update(season)
         if data.get("nzbInfoUrl"):
             sources.setdefault(page_key(data["nzbInfoUrl"]), set()).update(season)
             with_page.add(download_id)
-    found = await comment_pages(services, sorted(by_download.keys() - with_page)[:50])
+    # One request for each, so only the newest ones.
+    recent = sorted(by_download.keys() - with_page, key=lambda i: latest[i], reverse=True)[:50]
+    found = await comment_pages(services, recent)
     for download_id, page in found.items():
         sources.setdefault(page_key(page), set()).update(by_download[download_id])
     return sources

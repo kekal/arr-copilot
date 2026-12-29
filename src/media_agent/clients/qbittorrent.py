@@ -13,6 +13,8 @@ from ..errors import ServiceError
 
 log = logging.getLogger(__name__)
 NAME = "qBittorrent"
+# A few refused logins ban the address for an hour, so after one the server does not even try for a while.
+SILENCE = 15 * 60
 
 
 # Old versions keep switched-off files in this subfolder and show it in the name.
@@ -34,21 +36,28 @@ class QbittorrentClient:
         )
         # The library keeps one session, which is not made for parallel calls.
         self._lock = asyncio.Lock()
+        self._refused: ServiceError | None = None
+        self._silent_until = 0.0
+
+    def _refuse(self, reason: str, next_step: str) -> ServiceError:
+        step = f"{next_step}. The server does not log in again for {SILENCE // 60} minutes after this or until its restart"
+        self._refused, self._silent_until = ServiceError(NAME, reason, step), time.monotonic() + SILENCE
+        return self._refused
 
     async def _call(self, function: Callable[..., Any], **kwargs: Any) -> Any:
         async with self._lock:
+            if self._refused and time.monotonic() < self._silent_until:
+                raise ServiceError(NAME, self._refused.reason, self._refused.next_step)
             try:
                 return await asyncio.to_thread(function, **kwargs)
             except qbittorrentapi.LoginFailed as error:
-                raise ServiceError(
-                    NAME,
+                raise self._refuse(
                     "did not accept the login",
                     "Check QBITTORRENT_USERNAME and QBITTORRENT_PASSWORD, and also the port in QBITTORRENT_URL: "
                     "it must be the port of the web interface from the settings of qBittorrent",
                 ) from error
             except qbittorrentapi.Forbidden403Error as error:
-                raise ServiceError(
-                    NAME,
+                raise self._refuse(
                     "has banned the login for a while after failed attempts",
                     "Wait an hour or restart qBittorrent",
                 ) from error

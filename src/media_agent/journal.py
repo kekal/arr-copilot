@@ -25,7 +25,7 @@ class Journal(logging.Handler):
                     "time": datetime.fromtimestamp(record.created, UTC),
                     "level": record.levelname,
                     "from": record.name.removeprefix("media_agent.").replace("__main__", "main"),
-                    "message": self._redactor.text(self._plain.format(record)),
+                    "message": self._redactor.log_text(self._plain.format(record)),
                 }
             )
         except Exception:  # noqa: BLE001 - a broken record must not break the command that wrote it

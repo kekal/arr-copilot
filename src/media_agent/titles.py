@@ -13,13 +13,14 @@ MAX_NAMES = 5
 # The guides answer with pauses; what they have not said by then comes with the next answer.
 GUIDES_WAIT = 20
 CYRILLIC = re.compile(r"[\u0400-\u04ff]")
-# "II", "2nd Season", "S2", "TV-2" at the end: trackers write the number of a season in their own way.
+# "II", "2nd Season", "S2", "TV-2" at the end: often the number of a season, but "Babylon 5" is a name. So it is cut only
+# for a comparison, and only when a name that is known for certain is left, never in what the trackers are asked for.
 SEASON_SUFFIX = re.compile(r"(?i)[\s:,-]+(s\d+|season \d+|\d+(st|nd|rd|th) season|part \d+|tv-?\d*|i{2,3}|iv|\d)$")
 LEADING_TAGS = re.compile(r"^(\s*\[[^\]]*\])+")
 # The Japanese particle that everyone writes in their own way: "wo", "o", "o (wo)".
 PARTICLE = re.compile(r"(?i)\s+(?:wo|o)(?=\s)(?:\s*\((?:wo|o)\))?\s+")
-# Jackett may cut Cyrillic letters out of titles, and of a title in Russian only this is left: " E1-12 - 2026 DUB".
-NAMELESS = re.compile(r"(?i)^[\W_]*(s\d+|e\d+|(19|20)\d\d)\b|^[\W_]*s\d+e\d+")
+# Letters that Ukrainian, Belarusian, Serbian and Macedonian have and Russian does not.
+NOT_RUSSIAN = re.compile(r"[\u0402-\u040f\u0452-\u045f\u0404\u0454\u0490\u0491]")
 PARENTHESES = re.compile(r"\([^)]*\)")
 
 
@@ -35,6 +36,11 @@ def base(title: str) -> str:
     return title.strip()
 
 
+def is_one_of(title: str, known: set[str]) -> bool:
+    """Whether the title, as it is or without the number of a season, is one of the known ones in the form of `simple`."""
+    return simple(title) in known or simple(base(title)) in known
+
+
 def covers(short: str, long: str) -> bool:
     """Trackers look for all words of a query, so a shorter title also finds everything the longer one does."""
     words = simple(short).split()
@@ -48,51 +54,45 @@ def common_part(title: str) -> str:
     return part if len(part.split()) > 1 else title
 
 
-def looks_like(title: str, known: list[str]) -> bool:
-    """Whether a release seems to be of a series with one of these titles. Another series may have the same words."""
-    # A tracker finds a release by its name, so one that came without it was found by our query.
-    if NAMELESS.match(title):
-        return True
-    words = f" {simple(title)} "
-    return any(part and f" {part} " in words for part in (simple(common_part(base(name))) for name in known))
-
-
 def known_titles(series: dict) -> list[str]:
     return [series["title"], *(t["title"] for t in series.get("alternateTitles") or [])]
 
 
 def originals(series: dict) -> list[str]:
-    """The English title and the other titles of Sonarr, without repeats and without numbers of seasons."""
+    """The English title and the other titles of Sonarr as they are, without repeats and without a year at the end."""
     year = re.compile(r"\s*\(\d{4}\)$")
     found: list[str] = []
     for title in known_titles(series):
-        title = base(year.sub("", title))
+        title = year.sub("", title).strip()
         if title and not any(simple(title) == simple(other) for other in found):
             found.append(title)
     return found
 
 
 def search_names(asked: tuple[str, ...], series: dict) -> list[str]:
-    """What to ask the trackers: the titles of the agent and always the original ones."""
-    names: list[str] = []
-    for name in map(common_part, [*asked, *originals(series)[:3]]):
-        if any(covers(other, name) for other in names):
-            continue
-        names = [other for other in names if not covers(name, other)] + [name]
+    """What to ask the trackers: the titles of the agent word for word, then those of Sonarr while there is room."""
+    names = list(dict.fromkeys(asked))
+    for name in map(common_part, originals(series)):
+        if len(names) >= MAX_NAMES:
+            break
+        if not any(covers(other, name) for other in names):
+            names.append(name)
     return names[:MAX_NAMES]
 
 
 def from_releases(titles: list[str], known: list[str]) -> list[str]:
     """Translated titles that trackers write next to a title we know: "Translated / Original [1-12]"."""
-    wanted = {simple(base(title)) for title in known if not CYRILLIC.search(title)} - {""}
+    wanted = {simple(title) for title in known if not CYRILLIC.search(title)} - {""}
     found: dict[str, str] = {}
     for title in titles:
         # "[group] Names of the series [everything technical": only the names are needed.
         names = PARENTHESES.sub(" ", LEADING_TAGS.sub("", title).split("[")[0])
-        parts = [base(re.sub(r"\s+", " ", part)) for part in re.split(r"\s/\s|\|", names)]
-        if not any(simple(part) in wanted for part in parts):
+        parts = [re.sub(r"\s+", " ", part).strip() for part in re.split(r"\s/\s|\|", names)]
+        if not any(is_one_of(part, wanted) for part in parts):
             continue
-        for part in parts:
+        # With the number of a season after our title, the translation has it too.
+        whole = any(simple(part) in wanted for part in parts)
+        for part in parts if whole else map(base, parts):
             if CYRILLIC.search(part) and simple(part):
                 found.setdefault(simple(part), part)
     return list(found.values())[:6]
@@ -100,17 +100,23 @@ def from_releases(titles: list[str], known: list[str]) -> list[str]:
 
 async def from_guides(guides: Guides, series: dict) -> list[str]:
     """Russian titles of a series of the library. Anime is accepted only when its original title is the same."""
-    known = {simple(base(title)) for title in known_titles(series)}
+    known = {simple(title) for title in known_titles(series)} - {""}
     anime = series.get("seriesType") == "anime" or (series.get("originalLanguage") or {}).get("name") == "Japanese"
-    # One question is enough: the first title that is not the English one.
-    queries = (originals(series)[1:2] or [series["title"]]) if anime else []
+    # One question is enough: the first title that is not the English one or its next season.
+    english, *others = originals(series) or [series["title"]]
+    queries = [next((t for t in others if simple(base(t)) != simple(base(english))), english)] if anime else []
     by_id, *lists = await asyncio.gather(
         guides.by_tvdb_id(series["tvdbId"]) if series.get("tvdbId") else _nothing(), *(guides.anime(q) for q in queries)
     )
-    found = [item["translated"] for items in lists for item in items if simple(base(item["original"])) in known]
+    found = [
+        item["translated"] if simple(item["original"]) in known else base(item["translated"])
+        for items in lists
+        for item in items
+        if is_one_of(item["original"], known)
+    ]
     unique: dict[str, str] = {}
     for title in [*by_id, *found]:
-        unique.setdefault(simple(base(title)), base(title))
+        unique.setdefault(simple(title), title)
     return list(unique.values())[:4]
 
 
@@ -134,7 +140,7 @@ class Names:
             key = str(series.get("tvdbId") or series["title"])
             if key in self._known or key in self._asking:
                 continue
-            own = [t for t in known_titles(series) if CYRILLIC.search(t)] or from_releases(releases, known_titles(series))
+            own = [t for t in known_titles(series) if CYRILLIC.search(t) and not NOT_RUSSIAN.search(t)] or from_releases(releases, known_titles(series))
             if own:
                 self._keep(key, own[0])
             else:

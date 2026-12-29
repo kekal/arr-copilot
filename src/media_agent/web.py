@@ -82,7 +82,7 @@ async def flaresolverr_fetch(service: str, url: str) -> "Page | str":
     """
     endpoint = f"{service}/v1"
     payload = {"cmd": "request.get", "url": url, "maxTimeout": FLARESOLVERR_TIMEOUT}
-    log.info("FlareSolverr: asking %s for %s", endpoint, url)
+    log.info("FlareSolverr: asking %s for %s", endpoint, shown(url))
     try:
         # httpx has its own 5 s timeout by default and it fires before the outer asyncio.timeout.
         http_timeout = FLARESOLVERR_TIMEOUT / 1000 + 15
@@ -118,7 +118,7 @@ async def flaresolverr_fetch(service: str, url: str) -> "Page | str":
 
     if data.get("status") != "ok":
         log.warning(
-            "FlareSolverr did not solve the challenge for %s: %s", url, data.get("message", "unknown")
+            "FlareSolverr did not solve the challenge for %s: %s", shown(url), data.get("message", "unknown")
         )
         raise ServiceError(
             "Tracker",
@@ -129,15 +129,21 @@ async def flaresolverr_fetch(service: str, url: str) -> "Page | str":
     solution = data.get("solution") or {}
     final_url = solution.get("url") or ""
     if final_url.lower().startswith("magnet:"):
-        log.info("FlareSolverr: %s led to a magnet link", url)
+        log.info("FlareSolverr: %s led to a magnet link", shown(url))
         return final_url
+    # The browser follows redirects by itself, so its last address is checked like any other.
+    if final_url and origin(final_url) != origin(url) and await is_internal(origin(final_url)[1]):
+        raise refused(final_url)
 
     page = Page(
         status=solution.get("status", 200),
         content=(solution.get("response") or "").encode("utf-8"),
-        content_type=(solution.get("headers") or {}).get("content-type", "text/html"),
+        # The text comes as UTF-8 whatever the page says about itself.
+        content_type="text/html; charset=utf-8",
     )
-    log.info("FlareSolverr: %s solved, status %d, %d bytes", url, page.status, len(page.content))
+    if len(page.content) > MAX_BYTES:
+        raise ServiceError("Tracker", "the answer is larger than 10 MB", "Choose another release")
+    log.info("FlareSolverr: %s solved, status %d, %d bytes", shown(url), page.status, len(page.content))
 
     # Cache the clearance for this host: cf_clearance + the user agent that solved it.
     host = origin(url)[1]
@@ -147,7 +153,7 @@ async def flaresolverr_fetch(service: str, url: str) -> "Page | str":
     if cookie_header and agent:
         _store_clearance(host, cookie_header, agent)
     else:
-        log.warning("FlareSolverr: no cookies or user agent for %s, cannot cache", url)
+        log.warning("FlareSolverr: no cookies or user agent for %s, cannot cache", shown(url))
 
     return page
 
@@ -165,6 +171,20 @@ def shown(url: str) -> str:
     return f"{parts.hostname}{path}{'?' + '&'.join(numbers) if numbers else ''}"
 
 
+def refused(url: str) -> ServiceError:
+    log.warning("Refused to open %s: it leads into the internal network", shown(url))
+    return ServiceError(
+        "Tracker", "the address leads into the internal network, the request was refused", "Choose another release"
+    )
+
+
+def reached_internal(response: httpx.Response) -> bool:
+    """Whether the connection has really gone to an internal address: a name may answer differently the second time."""
+    stream = response.extensions.get("network_stream")
+    address = stream.get_extra_info("server_addr") if stream else None
+    return bool(address) and not ipaddress.ip_address(address[0].split("%")[0]).is_global
+
+
 async def is_internal(host: str) -> bool:
     """Whether the name leads to anything but a public address."""
     try:
@@ -176,22 +196,27 @@ async def is_internal(host: str) -> bool:
 
 class Web:
     def __init__(self, trusted: str, service_urls: tuple[str, ...], flaresolverr: str = "",
-                 cookies: Cookies | None = None):
-        """`trusted` is the Jackett address: the only internal target allowed for a redirect."""
+                 cookies: Cookies | None = None, internal_sites: tuple[str, ...] = ()):
+        """`trusted` is the Jackett address: the only internal target allowed for a redirect of a download."""
         self._flaresolverr = flaresolverr
         self._cookies = cookies
         self._trusted = origin(trusted)
-        self._service_hosts = {origin(url)[1] for url in service_urls}
+        self._services = {origin(url) for url in service_urls}
+        self._internal_sites = {origin(url) for url in internal_sites}
         self._client = httpx.AsyncClient(follow_redirects=False, headers=HEADERS)
 
     async def close(self) -> None:
         await self._client.aclose()
 
-    async def fetch(self, url: str, timeout: float) -> Page | str:
-        """The final page, or a magnet link if a redirect leads to one."""
+    async def fetch(self, url: str, timeout: float, download: bool = False) -> Page | str:
+        """The final page, or a magnet link if a redirect leads to one.
+
+        Only a `download` may go to our own services, for a .torrent file through Jackett. The address of a page is
+        written by strangers, and what the page says is shown to the agent.
+        """
         try:
             async with asyncio.timeout(timeout):
-                return await self._fetch(url)
+                return await self._fetch(url, download)
         except TimeoutError:
             log.warning("%s did not answer in %.0f s", shown(url), timeout)
             raise ServiceError("Tracker", f"did not answer in {timeout:.0f} s", "Repeat later") from None
@@ -200,27 +225,37 @@ class Web:
             raise ServiceError(
                 "Tracker", f"the page is unavailable ({type(error).__name__})", "Repeat later"
             ) from error
+        except ValueError as error:
+            # A broken address, here or in a redirect.
+            log.warning("An address that cannot be opened: %s", type(error).__name__)
+            raise ServiceError("Tracker", "the address of the page is broken", "Rely on the title") from error
 
-    async def _fetch(self, url: str) -> Page | str:
+    async def _fetch(self, url: str, download: bool) -> Page | str:
+        # What a site sets on the way to the page is forgotten after it: otherwise a session would outlive the cookie
+        # that the person has taken back.
+        session = httpx.Cookies()
         for hop in range(MAX_REDIRECTS + 1):
             if url.lower().startswith("magnet:"):
                 return url
             scheme, host, _ = target = origin(url)
             if scheme not in ("http", "https") or not host:
                 raise ServiceError("Tracker", "the address is neither http nor https", "Choose another release")
-            # The first address comes from the search itself and may be on a service host.
-            allowed = target == self._trusted or (hop == 0 and host in self._service_hosts)
+            own = download and (target == self._trusted or (hop == 0 and target in self._services))
+            allowed = own or target in self._internal_sites
             if not allowed and await is_internal(host):
-                log.warning("Refused to open %s: it leads into the internal network", shown(url))
-                raise ServiceError(
-                    "Tracker",
-                    "the address leads into the internal network, the request was refused",
-                    "Choose another release",
-                )
+                raise refused(url)
             # Chosen anew after every redirect: a cookie never goes to another site.
             login = self._cookies.header(url) if self._cookies else {}
+            if not login:
+                request = httpx.Request("GET", url)
+                session.set_cookie_header(request)
+                login = {"Cookie": request.headers["cookie"]} if "cookie" in request.headers else {}
+            self._client.cookies.clear()
             async with self._client.stream("GET", url, timeout=None, headers=login) as response:
-                if response.is_redirect:
+                if not allowed and reached_internal(response):
+                    raise refused(url)
+                session.extract_cookies(response)
+                if response.has_redirect_location:
                     url = urljoin(url, response.headers["location"])
                     continue
                 chunks, size = [], 0
@@ -235,7 +270,7 @@ class Web:
                 # Cloudflare challenge: try cached clearance first, then FlareSolverr.
                 if response.status_code in (403, 503) and looks_like_challenge(content):
                     if not self._flaresolverr:
-                        log.warning("Cloudflare challenge for %s, but flaresolverr is not configured", url)
+                        log.warning("Cloudflare challenge for %s, but flaresolverr is not configured", shown(url))
                         return Page(response.status_code, content, content_type)
 
                     host = origin(url)[1]

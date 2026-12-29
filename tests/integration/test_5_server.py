@@ -42,6 +42,11 @@ async def test_extension_for_the_app(stand):
     archive = zipfile.ZipFile(io.BytesIO(answer.content))
     manifest = json.loads(archive.read("manifest.json"))
     assert manifest["user_config"]["url"]["default"] == f"{AGENT}/mcp"
+    # Behind a proxy with a certificate the key must not go out in clear text.
+    async with httpx.AsyncClient() as client:
+        behind = await client.get(f"{AGENT}/media-agent.mcpb", headers={"X-Forwarded-Proto": "https"})
+    outside = json.loads(zipfile.ZipFile(io.BytesIO(behind.content)).read("manifest.json"))
+    assert outside["user_config"]["url"]["default"].startswith("https://")
     assert set(archive.namelist()) == {"manifest.json", "bridge.ps1", "bridge.sh"}
     config = manifest["server"]["mcp_config"]
     assert "${__dirname}/bridge.sh" in config["args"]
@@ -70,8 +75,10 @@ async def test_texts_and_hints_for_the_agent(agent, stand):
 async def test_the_container_is_locked_down(stand):
     info = (await stand.docker.get(f"/containers/{stand.container('media-agent')}/json")).json()
     assert info["Config"]["User"] == "10001:10001"
-    assert info["HostConfig"]["ReadonlyRootfs"]
-    # The only place to write to is for the cookies of sites.
+    # A read-only root is also the reason why nothing is written outside of the two places below.
+    assert info["HostConfig"]["ReadonlyRootfs"] and list(info["HostConfig"]["Tmpfs"]) == ["/tmp"]
+    assert info["HostConfig"]["CapDrop"] == ["ALL"] and "no-new-privileges:true" in info["HostConfig"]["SecurityOpt"]
+    # The only place that stays is for the cookies of sites and the Russian titles.
     assert [m["Destination"] for m in info["Mounts"]] == ["/state"]
 
 
@@ -97,7 +104,8 @@ async def test_a_cookie_survives_a_restart(agent, stand, dark):
 
 
 async def test_nothing_else_is_written(stand):
-    assert await stand.disk_changes("media-agent") == []
+    listed = await stand.run("media-agent", "find", "/state", "/tmp", "-type", "f")
+    assert set(listed.split()) <= {"/state/cookies.json", "/state/titles.json"}
 
 
 async def test_changed_key_of_sonarr_is_picked_up(agent, stand, dark):
@@ -144,7 +152,7 @@ async def test_logs_of_every_service(agent, stand, dark):
 async def test_no_secrets_anywhere(agent, impatient, stand, dark):
     """Runs last: looks through every answer and the whole log, written at the DEBUG level."""
     await agent.search(dark, source="jackett")
-    secrets = [stand.sonarr_key, stand.jackett_key, "adminadmin", TOKEN, "stand-passkey-1"]
+    secrets = [stand.sonarr_key, stand.jackett_key, "adminadmin", TOKEN, "stand-passkey-1", "stand-session-1"]
     secrets.append(getattr(stand, "old_key", stand.sonarr_key))
     texts = {"answers": "\n".join(agent.answers + impatient.answers), "log": await stand.log("media-agent")}
     assert len(agent.answers) > 1 and "DEBUG" in texts["log"]

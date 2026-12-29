@@ -12,7 +12,8 @@ from .errors import ServiceError
 from .web import Page
 
 SHORT_TEXT = 3000
-FULL_TEXT = 10000
+# A post is kept whole. Without a post it is the text of the whole page, with comments and menus, so there is a limit.
+WHOLE_PAGE = 10000
 REMEMBERED = 6 * 60 * 60
 MAX_REMEMBERED = 500
 # Forums and trackers call the text of a post by one of these names; the first post is the description.
@@ -50,8 +51,12 @@ def decode(page: Page) -> str:
 def page_text(html: str) -> tuple[str, bool]:
     """The first post, or the whole page if there is nothing like a post, and whether it is a post."""
     tree = LexborHTMLParser(html)
-    for node in tree.css("script, style, noscript, head, nav, form"):
+    for node in tree.css("script, style, noscript, head, nav"):
         node.decompose()
+    for node in tree.css("form"):
+        # Some sites put the whole topic into a form.
+        if node.css_first(POST) is None:
+            node.decompose()
     for node in tree.css(BLOCKS):
         node.insert_before("\n")
     post = tree.css_first(POST)
@@ -69,6 +74,10 @@ def cut(text: str, limit: int) -> str:
 def describe(page: Page, full_text: bool = True) -> str:
     """The description of the release, word for word."""
     html = decode(page)
+    text, is_post = page_text(html)
+    # The post is here, so a captcha or a login somewhere else on the page does not matter.
+    if is_post and page.status < 300:
+        return text if full_text else cut(text, SHORT_TEXT)
     if page.status in (401, 403) or ROBOT_CHECK.search(html):
         if ROBOT_CHECK.search(html):
             raise ServiceError(
@@ -77,14 +86,13 @@ def describe(page: Page, full_text: bool = True) -> str:
                 "Repeating will not help. Rely on the title, the files and separate_tracks if there are any, and give the person the link page",
             )
         raise ServiceError("Tracker", LOGIN_ERROR, LOGIN_STEP)
-    if page.status >= 400:
+    if page.status >= 300:
         raise ServiceError("Tracker", f"the page answered with code {page.status}", "Rely on the title and the files")
-    text, is_post = page_text(html)
-    if not is_post and len(text) < 500 and LOGIN.search(html):
+    if len(text) < 500 and LOGIN.search(html):
         raise ServiceError("Tracker", LOGIN_ERROR, LOGIN_STEP)
     if not text:
         raise ServiceError("Tracker", "the page has no text", "Rely on the title and the files")
-    return cut(text, FULL_TEXT if full_text else SHORT_TEXT)
+    return cut(text, WHOLE_PAGE if full_text else SHORT_TEXT)
 
 
 class Descriptions:
@@ -96,7 +104,9 @@ class Descriptions:
         self._locks: dict[str, asyncio.Lock] = {}
 
     def forget(self, site: str) -> None:
-        for address in [a for a in self._known if site_of(a) == site]:
+        """The pages of the site, opened by http or by https."""
+        name = site.partition("://")[2]
+        for address in [a for a in self._known if site_of(a).partition("://")[2] == name]:
             del self._known[address]
 
     async def read(self, address: str, timeout: float, full_text: bool) -> str:

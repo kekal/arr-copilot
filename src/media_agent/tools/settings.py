@@ -170,6 +170,7 @@ async def update(
     changed = difference(before, after)
     if not changed:
         return {"status": "no_changes", "hint": "The values are already like this"}
+    sonarr.check_setting(section, proposed)
     if apply and revision != actual:
         raise ServiceError(
             "Server",
@@ -228,8 +229,20 @@ def set_fields(item: dict, values: Any) -> None:
         raise ServiceError("Server", "fields must be an object", 'Pass {"name": value}')
     known = {f["name"]: f for f in item.get("fields") or []}
     check_names(set(known), values)
+
+    def hidden(field: dict) -> bool:
+        return field.get("privacy") in ("apiKey", "password") or field.get("value") == MASK
+
+    moved = "baseUrl" in values and values["baseUrl"] != (known["baseUrl"].get("value"))
+    if moved and any(hidden(f) and f.get("value") for f in known.values()):
+        # Sonarr puts the kept key back and tries the new address at once, so the key would go there.
+        raise ServiceError(
+            "Server",
+            "the address of an indexer with a key is changed only by the owner: the key would be sent to the new address",
+            "Change it in the web interface of Sonarr",
+        )
     for name, value in values.items():
-        if known[name].get("privacy") in ("apiKey", "password") or known[name].get("value") == MASK:
+        if hidden(known[name]):
             raise ServiceError(
                 "Server",
                 f"the field {name} is hidden, the owner changes it",
@@ -277,9 +290,15 @@ def specification(short: dict, existing: list[dict]) -> dict:
         (s for s in existing if (s["name"], s["implementation"]) == (short["name"], short["implementation"])),
         {"name": short["name"], "implementation": short["implementation"]},
     )
-    result = copy.deepcopy(base) | {"negate": bool(short.get("negate")), "required": bool(short.get("required"))}
     fields = short.get("fields") or {}
-    result["fields"] = [{"name": name, "value": value} for name, value in fields.items()]
+    if not isinstance(fields, dict):
+        raise ServiceError("Server", "fields of a specification must be an object", 'Pass {"name": value}')
+    # What is not named stays as it was.
+    result = copy.deepcopy(base)
+    for mark in ("negate", "required"):
+        result[mark] = bool(short.get(mark, base.get(mark)))
+    values = {f["name"]: f.get("value") for f in base.get("fields") or []} | fields
+    result["fields"] = [{"name": name, "value": value} for name, value in values.items()]
     return result
 
 

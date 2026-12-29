@@ -9,7 +9,7 @@ services:
     restart: unless-stopped
     read_only: true
     tmpfs: [/tmp]
-    # Only the cookies of sites, see set_site_cookie.
+    # The cookies of sites, see set_site_cookie, and the Russian titles that were found.
     volumes: ["state:/state"]
     cap_drop: [ALL]
     security_opt: ["no-new-privileges:true"]
@@ -26,7 +26,8 @@ services:
       QBITTORRENT_URL: ${QBITTORRENT_URL:-http://172.17.0.1:8080}
       QBITTORRENT_USERNAME: ${QBITTORRENT_USERNAME:?set QBITTORRENT_USERNAME, see README.md}
       QBITTORRENT_PASSWORD: ${QBITTORRENT_PASSWORD:?set QBITTORRENT_PASSWORD, see README.md}
-      FLARESOLVERR_URL: ${FLARESOLVERR_URL:-http://172.17.0.1:8191}
+      FLARESOLVERR_URL: ${FLARESOLVERR_URL-http://172.17.0.1:8191}
+      INTERNAL_SITES: ${INTERNAL_SITES:-}
       SONARR_CATEGORY: ${SONARR_CATEGORY:-}
       SONARR_SEARCH_TIMEOUT: ${SONARR_SEARCH_TIMEOUT:-1800}
       JACKETT_TRACKER_TIMEOUT: ${JACKETT_TRACKER_TIMEOUT:-120}

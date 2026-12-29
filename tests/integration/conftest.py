@@ -4,6 +4,9 @@ import pytest
 
 if "AGENT_URL" not in os.environ:
     collect_ignore_glob = ["*"]
+elif [os.environ[f"{name}_URL"].rpartition(":")[2] for name in ("SONARR", "JACKETT", "QBITTORRENT")] != ["18989", "19117", "18080"]:
+    # The tests change settings and import files, and the real services differ only by their ports.
+    pytest.exit("These are not the services of the stand, nothing was run", 2)
 else:
     from stand import Agent, Stand
 

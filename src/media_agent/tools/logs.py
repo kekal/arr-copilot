@@ -1,6 +1,5 @@
 """logs."""
 
-import re
 from datetime import UTC, datetime
 from typing import Annotated, Literal
 
@@ -9,6 +8,7 @@ from mcp_types import CallToolResult
 from pydantic import Field
 
 from .. import instructions
+from ..compact import Redactor
 from ..pages import cut
 from ..services import Services
 from .search import READ
@@ -18,12 +18,6 @@ MESSAGE = 600
 SCANNED = 1000
 PROBLEMS = {"WARN", "WARNING", "ERROR", "FATAL", "CRITICAL"}
 QBITTORRENT_LEVELS = {1: "INFO", 2: "INFO", 4: "WARNING", 8: "CRITICAL"}
-# Trackers also put personal keys into the path: /announce/0123456789abcdef0123456789abcdef.
-KEY_IN_PATH = re.compile(r"(?<=/)[0-9a-fA-F]{32}(?=[/?\s\"']|$)")
-KEY_IN_TEXT = re.compile(
-    r"(?i)\b(password|passwd|torrent_pass|authkey|auth_key|rsskey|token|cookie|set-cookie|authorization)"
-    r"(\"?\s*[=:]\s*\"?)[^&\"'<>\r\n]+"
-)
 
 
 def register(mcp: MCPServer, services: Services) -> None:
@@ -54,13 +48,14 @@ async def read(services: Services, source: Source, lines: int, problems_only: bo
         "scanned": len(records),
         "scanned_since": stamp(records[0]["time"]) if records else None,
         "found": len(found),
-        "lines": [line(r) for r in found[-lines:]],
+        "lines": [line(r, services.redactor) for r in found[-lines:]],
         "hint": "The time is in UTC, the newest records are at the bottom" if found else "No records fit",
     }
 
 
-def line(record: dict) -> str:
-    text = KEY_IN_TEXT.sub(r"\1\2***", KEY_IN_PATH.sub("***", " ".join(record["message"].split())))
+def line(record: dict, redactor: Redactor) -> str:
+    # Hidden before the lines are joined: a cookie lasts to the end of its line, not of the whole record.
+    text = " ".join(redactor.log_text(record["message"]).split())
     origin = f" {record['from']}:" if record["from"] else ""
     return f"{stamp(record['time'])} {record['level'].upper()}{origin} {cut(text, MESSAGE)}"
 

@@ -9,7 +9,11 @@ from urllib.parse import parse_qs, urlsplit
 
 from bencode2 import BencodeDecodeError, bdecode, bencode
 
+# What Sonarr takes for a video too, disc images included.
 VIDEO = {
+    ".divx",
+    ".img",
+    ".iso",
     ".mkv",
     ".mp4",
     ".avi",
@@ -25,7 +29,11 @@ VIDEO = {
     ".flv",
     ".ogm",
 }
-AUDIO = {".mka", ".ac3", ".eac3", ".dts", ".aac", ".flac", ".mp3", ".ogg", ".opus", ".m4a", ".wav", ".thd"}
+# The same list as in sonarr/join-audio.sh.
+AUDIO = {
+    ".mka", ".aac", ".ac3", ".eac3", ".ec3", ".dts", ".dtshd", ".thd", ".truehd", ".flac", ".mp3", ".mp2", ".m4a", ".ogg",
+    ".oga", ".opus", ".wav", ".wma",
+}  # fmt: skip
 SUBTITLES = {".srt", ".ass", ".ssa", ".sub", ".idx", ".sup", ".vtt", ".mks"}
 MAX_FOLDERS = 20
 

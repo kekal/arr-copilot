@@ -62,7 +62,7 @@ async def test_slow_tracker_is_dropped(impatient, stand, dark):
     )
     await asyncio.sleep(1)
     running = await impatient.call("job_status", job_id=started["job_id"])
-    assert running["waiting_for"] == ["Tracker A"] and running["searched_titles"] == ["Dark"]
+    assert running["waiting_for"] == ["Tracker A"] and running["searched_titles"] == ["dark 77", "Dark"]
     failed = await impatient.finish(started, failed=True)
     assert "did not answer in 4 s" in failed["error"]
 
@@ -105,7 +105,7 @@ async def test_pages_of_the_result(agent, stand, dark):
 
 async def test_errors_of_a_search(agent, stand, dark):
     lost = await agent.fail("job_status", job_id="nosuch")
-    assert lost["error"] == "The job is not found, start the search again"
+    assert "The job is not found" in lost["error"] and "pending_imports" in lost["next_step"]
     started = await agent.call("search_start", series_id=9999, season=1)
     assert "in the library" in (await agent.finish(started, failed=True))["error"]
     job_id, _, _ = await agent.search(dark)
@@ -127,15 +127,17 @@ async def test_the_original_title_is_always_searched(agent, stand, dark):
 
 
 async def test_guides_to_titles(agent, stand, dark, bebop):
+    # The answers may be known from other tests already.
+    await stand.restart("media-agent")
+    await stand.tracker(torznab="empty", site="empty")
     found = await agent.call("series_overview", query=MADE_UP)
     assert [m["series_id"] for m in found["matches"]] == [bebop] and "guide" in found["hint"]
-    await stand.tracker(torznab="empty", site="empty")
     for _ in range(2):
         _, done, _ = await agent.search(dark)
         assert done["result"]["translated_titles"] == {"from_guides": [RUSSIAN_DARK]}
     # Everything was asked once, however often it is needed.
     asked = [r for r in await stand.tracker_requests() if r.startswith(("/api/animes", "/w/api.php"))]
-    assert len(asked) == len(set(asked)) and len(asked) <= 5
+    assert asked and len(asked) == len(set(asked)) and len(asked) <= 5
 
 
 async def test_a_broken_guide_is_left_alone(impatient, stand, dark):
@@ -208,7 +210,14 @@ async def test_releases_come_as_rows_of_a_sorted_table(agent, stand, dark):
     jackett, _, there = await agent.search(dark, source="jackett", queries=[RUSSIAN_DARK])
     one, *others = [r["release_id"] for r in there if RUSSIAN_DARK in r["title"]]
     partly = await agent.call("release_details", job_id=jackett, release_ids=[one])
-    assert {r["release_id"] for r in partly["left_out"]} == set(others) and "Not finished" in partly["hint"]
+    # Everything that is not opened is named, whatever its title: what is of this series is for the agent to see.
+    assert {r["release_id"] for r in partly["left_out"]} == {r["release_id"] for r in there} - {one}
+    assert others and "left_out" in partly["hint"]
+
+
+async def test_a_part_of_a_title_is_not_the_title(agent, stand, bebop):
+    found = await agent.call("series_overview", query="Bebop")
+    assert [s["series_id"] for s in found["similar_in_library"]] == [bebop] and "series_id" not in found
 
 
 async def test_two_searches_give_one_table(agent, stand, dark):
@@ -277,7 +286,8 @@ async def test_full_text_and_other_files(agent, stand, dark):
     assert [(t["folder"], t["kind"], t["example"]) for t in short["separate_tracks"]] == [
         ("sound", "audio", "rus.ac3"), ("subs", "subtitles", "rus.srt"),
     ]  # fmt: skip
-    assert full["description"] == short["description"] and "Released: 2017" in short["description"]
+    assert "Released: 2017" in short["description"] and short["description"].endswith("…")
+    assert len(full["description"]) > 3000 and full["description"].startswith(short["description"][:-1])
     # The .torrent and the page were asked for once: trackers limit downloads and requests.
     asked = await stand.tracker_requests()
     assert len([r for r in asked if r.startswith("/dl/102")]) == 1

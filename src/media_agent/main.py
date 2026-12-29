@@ -66,7 +66,10 @@ class LoggingServer(MCPServer):
 
     async def call_tool(self, name: str, arguments: dict[str, Any], context: Context | None = None) -> Any:
         started = time.monotonic()
-        hidden = {**arguments, "cookie": "***"} if "cookie" in arguments else arguments
+        # Whatever the arguments are called: a cookie may come under a wrong name.
+        hidden = arguments
+        if name == "set_site_cookie":
+            hidden = {key: value if key == "site" else "***" for key, value in arguments.items()}
         asked = one_line(json.dumps(hidden, ensure_ascii=False))
         try:
             result = await super().call_tool(name, arguments, context)
@@ -119,7 +122,9 @@ def create_app(services: Services) -> ASGIApp:
         if not is_local(host) and host_name(host) not in services.config.allowed_hosts:
             return PlainTextResponse("Invalid Host header", 421)
         # The address the person has just opened is the right one for the app too.
-        return Response(build_extension(f"http://{host}/mcp"), media_type="application/octet-stream")
+        scheme = request.headers.get("x-forwarded-proto", request.url.scheme)
+        scheme = "https" if scheme == "https" else "http"
+        return Response(build_extension(f"{scheme}://{host}/mcp"), media_type="application/octet-stream")
 
     app = mcp.streamable_http_app(
         # No sessions: a restart of the container does not break the connection of the client.

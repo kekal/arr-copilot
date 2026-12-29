@@ -21,7 +21,7 @@ Checked on 27 December 2026. What was read is the code of the functions the serv
 - A model silently drops unfamiliar fields. Before writing settings the server checks that no field was lost.
 - The key is passed in a header, not in the address. The library writes to the disk only when it downloads files, and the server does not call that function.
 
-**qbittorrent-api.** The library repeats any request after a broken connection, and this cannot be turned off. The only changing function the server calls is `torrents_add`, and adding a torrent with the same hash again changes nothing. One session is not made for parallel calls, so requests go one after another.
+**qbittorrent-api.** The library repeats any request after a broken connection, and this cannot be turned off. The server calls two changing functions, and a repeat of either changes nothing: `torrents_add` with the same hash, and `torrents_file_priority`, which sets the same files to the same state. One session is not made for parallel calls, so requests go one after another.
 
 **mcp.** Only the command line and the client start processes, and the server uses neither. The library checks `Origin`; the access key and `Host` are checked by [main.py](../src/media_agent/main.py).
 
@@ -31,12 +31,12 @@ Checked on 27 December 2026. What was read is the code of the functions the serv
 
 ## Functions in use and their tests
 
-Every function is checked on a real service: one success and at least one failure. The full list of reads and writes of Sonarr is kept by [test_6_libraries.py](../tests/integration/test_6_libraries.py), and `test_the_lists_are_complete` does not let a function in without a test.
+The functions of Sonarr, Jackett and qBittorrent are checked on the real services of the stand. The full list of reads and writes of Sonarr is kept by [test_6_libraries.py](../tests/integration/test_6_libraries.py), and `test_the_lists_are_complete` does not let a function of `SonarrClient` in without a test; for the other libraries nothing enforces that. The guides to titles are never asked by the tests: the stand answers in their place. Requests to FlareSolverr have no test.
 
 | Library | Functions | Tests |
 | --- | --- | --- |
 | sonarr-py | Reads and writes through `SonarrClient` | `test_sonarr_read`, `test_sonarr_wrong_key`, `test_sonarr_missing_objects`; the state of the service after a write is checked by `test_1_story.py`, `test_3_grab_import.py` and `test_4_settings.py` |
-| qbittorrent-api | `app_version`, `torrents_info`, `torrents_properties`, `torrents_files`, `torrents_add`, `log_main` | `test_qbittorrent`, `test_i_jackett_release`, `test_magnet`, `test_logs_of_every_service` |
+| qbittorrent-api | `app_version`, `torrents_info`, `torrents_properties`, `torrents_files`, `torrents_add`, `torrents_file_priority`, `log_main` | `test_qbittorrent`, `test_i_jackett_release`, `test_magnet`, `test_a_part_first_and_the_rest_later`, `test_logs_of_every_service` |
 | httpx | `AsyncClient.get`, `AsyncClient.stream` | `test_jackett`, `test_details_survive_every_bad_page`, `test_web_limits` |
 | mcp | `MCPServer`, Streamable HTTP without sessions | `test_5_server.py` |
 | bencode2 | `bdecode`, `bencode` | `test_torrent`, `test_i_jackett_release` |

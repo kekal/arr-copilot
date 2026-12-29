@@ -1,6 +1,7 @@
 """One fixed look for releases: a row of the table with everything that can be read without understanding the text."""
 
 import re
+from collections import Counter
 from pathlib import PurePosixPath
 from statistics import median
 
@@ -14,8 +15,10 @@ FORMATS = (
     ("XviD", re.compile(r"(?i)\b(xvid|divx)\b")),
 )
 RESOLUTION = re.compile(
-    r"(?i)\b(2160|1440|1080|720|576|540|480|360)[pi]\b|\b(?:3840|2560|1920|1280|1024|854|848|720|640)\s?[x\u0445\u00d7]\s?(\d{3,4})\b"
+    r"(?i)\b(2160|1440|1080|720|576|540|480|360)[pi]\b|\b(3840|2560|1920|1440|1280|1024|854|848|720|640)\s?[x\u0445\u00d7]\s?(\d{3,4})\b"
 )
+# The width tells more than the height: 1920x800 and 1920x1088 are 1080p, 1280x960 is 720p.
+BY_WIDTH = {3840: 2160, 2560: 1440, 1920: 1080, 1440: 1080, 1280: 720}
 # "WEB-DL 1080 H.265": some titles leave the letter out.
 BARE_HEIGHT = re.compile(r"\b(2160|1080|720)\b")
 ULTRA_HD = re.compile(r"(?i)\b(4k|uhd)\b")
@@ -34,7 +37,15 @@ NOISE = re.compile(
 )
 # "v2" and "Studio3" are not episodes, "E05" and "ep 5" are.
 NUMBER = re.compile(r"(?i)(?<![a-z\d])(?:episode|ep?)?\s?(\d+)(?!\d)")
-SEASON_EPISODE = re.compile(r"(?i)s(\d{1,2})[ ._-]*ep?[ ._-]*(\d{1,4})")
+# One file may hold several: "S01E01E02", "S01E01-E03", "S01E01-03".
+SEASON_EPISODE = re.compile(
+    r"(?i)s(\d{1,2})[ ._-]*ep?[ ._-]*(\d{1,4})((?:[ ._]*-?[ ._]*ep?\d{1,4}|-\d{1,3}(?![\da-z]|\.\d\b))*)"
+)
+# "2x05", but not "704x396", not "1x02x03" and not "AAC 2x192".
+SEASON_X_EPISODE = re.compile(r"(?i)(?<![\dx])(\d{1,2})x(\d{2})(?![\dx])")
+# "S01-03", "Seasons 1-5", "1-5 seasons", in Russian too: seasons, not episodes.
+SEASONS_BEFORE = re.compile(r"(?i)(\bs|\bseasons?|\u0441\u0435\u0437\u043e\u043d\w*)[\s:(\[]*$")
+SEASONS_AFTER = re.compile(r"(?i)^\s*(seasons?|\u0441\u0435\u0437\u043e\u043d)")
 RANGE_IN_TITLE = re.compile(r"(?<![\d.])(\d{1,4})\s*[-\u2013]\s*(\d{1,4})(?![\d.pi])")
 
 
@@ -48,14 +59,17 @@ def video_format(*texts: str) -> str | None:
 
 
 def height(*texts: str) -> int | None:
+    """The first text is the title: only there a bare "1080" is a resolution, elsewhere it may be a size in megabytes."""
     for text in texts:
         if match := RESOLUTION.search(text):
-            lines = int(match[1] or match[2])
-            # A film of 1920x800 is still 1080p: take the nearest usual height that is not lower.
-            return min((h for h in HEIGHTS if h >= lines), default=lines)
+            if match[1]:
+                return int(match[1])
+            width, lines = int(match[2]), int(match[3])
+            # A film of 848x360 is 360p, one of 720x400 is 480p: take the nearest usual height that is not lower.
+            return BY_WIDTH.get(width) or min((h for h in HEIGHTS if lines <= h <= 720), default=720)
         if ULTRA_HD.search(text):
             return 2160
-        if match := BARE_HEIGHT.search(text):
+        if text is texts[0] and (match := BARE_HEIGHT.search(text)):
             return int(match[1])
     return None
 
@@ -68,36 +82,62 @@ def main_files(files: list[dict]) -> list[dict]:
     return [f for f in files if f["size_bytes"] >= usual / 4]
 
 
-def numbers_of(files: list[dict]) -> dict[str, tuple[int | None, int]]:
-    """The season, if it is written, and the number of the episode by the name of every file; empty when unclear."""
+def season_and_episodes(name: str) -> tuple[int, tuple[int, ...]] | None:
+    """What a name like "S01E01-E03" or "2x05" states by itself."""
+    if match := SEASON_EPISODE.search(name):
+        first = int(match[2])
+        numbers = [first, *(int(n) for n in re.findall(r"\d+", match[3]))]
+        if "-" in match[3] and len(numbers) == 2:
+            # "S01E05-2" and "S01E05-264" are not ranges, the tail means something else.
+            numbers = list(range(first, numbers[1] + 1)) if 0 < numbers[1] - first < 30 else [first]
+        return int(match[1]), tuple(dict.fromkeys(numbers))
+    if match := SEASON_X_EPISODE.search(name):
+        return int(match[1]), (int(match[2]),)
+    return None
+
+
+def numbers_of(files: list[dict]) -> dict[str, tuple[int | None, tuple[int, ...]]]:
+    """The season, if it is written, and the episodes by the names of the files. A file with an unclear name is left out."""
     files = main_files(files)
-    names = [PurePosixPath(f["name"]).stem for f in files]
-    pairs = [SEASON_EPISODE.search(name) for name in names]
-    if names and all(pairs):
-        return {f["name"]: (int(pair[1]), int(pair[2])) for f, pair in zip(files, pairs, strict=True)}
-    numbers = [[int(n) for n in NUMBER.findall(NOISE.sub(" ", name.replace("_", " ")))] for name in names]
-    if len(names) > 1 and len({len(row) for row in numbers}) == 1:
+    stems = {f["name"]: PurePosixPath(f["name"]).stem for f in files}
+    stated = {name: found for name, stem in stems.items() if (found := season_and_episodes(stem))}
+    if stated:
+        return stated
+    numbers = {name: [int(n) for n in NUMBER.findall(NOISE.sub(" ", s.replace("_", " ")))] for name, s in stems.items()}
+    if len(numbers) == 1:
+        return {name: (None, (row[0],)) for name, row in numbers.items() if len(row) == 1}
+    # One odd file, "02.5" or "Special", must not hide the numbers of the others.
+    usual = Counter(len(row) for row in numbers.values()).most_common(1)
+    alike = {name: row for name, row in numbers.items() if usual and len(row) == usual[0][0]}
+    if len(alike) > 1 and len(alike) * 2 > len(numbers):
         # The number of the episode is the one that differs in every name.
-        for column in zip(*numbers, strict=True):
+        for column in zip(*alike.values(), strict=True):
             if len(set(column)) == len(column):
-                return {f["name"]: (None, n) for f, n in zip(files, column, strict=True)}
-    if len(names) == 1 and len(numbers[0]) == 1:
-        return {files[0]["name"]: (None, numbers[0][0])}
+                return {name: (None, (n,)) for name, n in zip(alike, column, strict=True)}
     return {}
 
 
 def episodes(files: list[dict]) -> tuple[str | None, int]:
     """The numbers of the episodes by the names of the files, and how many files there are."""
     seasons: dict[int | None, set[int]] = {}
-    for season, number in numbers_of(files).values():
-        seasons.setdefault(season, set()).add(number)
+    known, count = numbers_of(files), len(main_files(files))
+    for season, numbers in known.values():
+        seasons.setdefault(season, set()).update(numbers)
     found = [(f"S{s}: " if s is not None else "") + ranges(sorted(n)) for s, n in sorted(seasons.items(), key=lambda i: i[0] or 0)]
-    return "; ".join(found) or None, len(main_files(files))
+    if found and count > len(known):
+        found.append(f"not recognised: {plural(count - len(known), 'file')}")
+    return "; ".join(found) or None, count
 
 
 def episodes_in_title(title: str) -> tuple[str | None, int]:
     """For a magnet link: the longest range written in the title."""
-    found = [(int(a), int(b)) for a, b in RANGE_IN_TITLE.findall(title) if 0 < int(a) < int(b) < 2000 and int(b) < 1900]
+    found = [
+        (int(m[1]), int(m[2]))
+        for m in RANGE_IN_TITLE.finditer(title)
+        if 0 < int(m[1]) < int(m[2]) < 1900
+        and not SEASONS_BEFORE.search(title[: m.start()])
+        and not SEASONS_AFTER.search(title[m.end() :])
+    ]
     if not found:
         return None, 0
     first, last = max(found, key=lambda r: r[1] - r[0])

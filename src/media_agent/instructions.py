@@ -29,9 +29,9 @@ Subtitles: languages and where they are. Write "not stated" in a cell you know n
 drop one of these two columns if you know nothing in every row."""
 
 QUEUE_TABLE = """\
-| Series | Russian title | Release | In release | In library | New | Overwrites | Imported |
-| --- | --- | --- | --- | --- | --- | --- | --- |
-| Series A | Name A | [Tracker A](https://a.example/1), 4.2 GB | S1: 1-12 | S1: 1-11 | S1: 12 | \
+| Series | Russian title | Release | State | In release | In library | New | Overwrites | Imported |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| Series A | Name A | [Tracker A](https://a.example/1), 4.2 GB | waits for an import | S1: 1-12 | S1: 1-11 | S1: 12 | \
 S1: 1-11, the library has the same files | partly, S1: 1-11 |"""
 
 SERIES_TABLE = """\
@@ -77,12 +77,13 @@ them unless the person asks. Write everything else below the table. Releases hav
 
 The look of the queue. pending_imports without parameters gives the field table, a row for every release in the queue \
 of Sonarr. Show it as a table with its columns, all of them, word for word and in its order, a single release too. A \
-value that repeats in the next row is written in full again, never as "same" or a dash: \
+value that repeats in the next row is written in full again, never as "same" or a dash:
 {QUEUE_TABLE}
-In release is what the files of the release are, In library what these seasons have now, New the episodes an import \
+State is there only when something does not wait for an import yet. In release is what the files of the release are, In library what these seasons have now, New the episodes an import \
 would add, Overwrites the episodes an import would overwrite and whether the library has the same files or different \
 ones, Imported whether this very release was imported before and whether another one has taken its place since. The numbers come from the names of the files: before an import check them \
-with download_id. If the answer has the field problem, say it before the table: then the facts are incomplete, and \
+with download_id. "Not verified" means that the season is only a guess of Sonarr or that the numbers can be read in two \
+ways: find it out with download_id before you say anything about new or overwritten episodes. If the answer has the field problem, say it before the table: then the facts are incomplete, and \
 nothing may be imported or removed by this table. Below the table write at most one line for a release and only what helps to decide, for example that \
 nothing in it is new and the record can be removed. Do not retell the messages of Sonarr, and do not make up a Russian \
 title that is not stated.
@@ -95,13 +96,16 @@ number through all seasons. Match by absolute, titles and dates, and if they dis
 have only numbers in their names, a match with absolute is enough when there are as many files as episodes.
 
 Search. First look in the history where the earlier episodes were downloaded from. If the series is not in Sonarr, \
-suggest adding it: the search does not start without that. An earlier release is marked in the results with the field \
+suggest adding it (series_overview shows similar_in_library when only a part of the title fits: that may be another series): the search does not start without that. An earlier release is marked in the results with the field \
 previous_release_seasons: which seasons were already taken from it. Check it first. Search for the first episode of \
 the season even if the fifth one is needed. Search for a whole season only on request. Titles: \
 translators invent freely and every site has a translation of its own, so never rely on a translation you made up. \
 Trackers usually write the original title next to the translated one: pass in queries the original title and next to \
 it one or two rare words of it: a tracker looks for all the words at once, everyone writes particles and endings in \
-their own way, and a long query loses releases. The server adds the titles known to Sonarr by itself. If little was \
+their own way, and a long query loses releases. Your queries go to the trackers word for word: leave out the number of \
+the season, but keep a number that belongs to the name, as in "Babylon 5". The server adds titles known to Sonarr while \
+there is room, five titles in all; searched_titles shows what was asked, the other ones are in other_titles of \
+series_overview. If little was \
 found, take a title from translated_titles.from_releases of the result, which the trackers write themselves, or from from_guides, which is only a hint, and search with \
 source=jackett once more: some trackers write only the translation. from_guides comes from Shikimori and Wikidata, free \
 sites that must be treated with care: the server asks them by itself, once per title and only when nothing else helped. \
@@ -114,8 +118,10 @@ goes into the table: any language, quality, studio, size, number of seeders, an 
 The person chooses, not you: never leave out a release because it seems worse, is in a language the library does not \
 have or lacks an episode; say that below the table. Compare the number of files with the number of episodes of the \
 season; a release with an unfamiliar title, without one or a doubtful one is shown too, with the doubt below. Of other \
-seasons of the same series write one line below the table: how many there are and which seasons. Open the releases in \
-parts if there are many, and open those the server names in left_out.
+seasons of the same series write one line below the table: how many there are and which seasons. A result longer than \
+one page has next_offset: read the rest through offset before you choose what to open. Open the releases in parts if \
+there are many. The server does not judge which release is of which series: left_out names all that were not opened, \
+look through it and open those of this series and season.
 
 Choice. Show the releases always as one table, a single release too:
 {RELEASE_TABLE}
@@ -127,8 +133,9 @@ players: XviD of about 480p, and the server writes these values when nothing sta
 JAP+Sub means the original Japanese sound with Russian subtitles: write both, never "not stated". The subtitles are \
 inside the video unless separate_tracks has a folder with them; a folder of signs only translates the inscriptions \
 for the dubbing and is not these subtitles.
-Warn about sound in separate files before the choice: it will not be inside the video, import_files will ask Sonarr \
-to put the tracks next to the episodes and will tell which ones fit. Mention a release without video in one line, not \
+Warn about sound in separate files before the choice: import_files asks Sonarr to put the tracks next to the episodes and \
+tells which ones fit. If the owner has set up the script join-audio.sh in Sonarr, it then puts them into the video by \
+itself; for episodes imported earlier the person can ask for join_audio. Mention a release without video in one line, not \
 in the table.
 Do not interpret the translation: no guesses whether it is official, and nothing carried over from another release. If \
 the page of a release could not be read, say below the table that the translation may be described there in more detail.
@@ -144,7 +151,9 @@ beyond doubt, do it without further questions. Remove from the queue what is alr
 old files means the same source. In case of doubt or a replacement of \
 another file ask the person. An episode that has a file of another size in the library is always a question to the \
 person, even if the new file is worse: do not drop it by yourself. First decide about every file of the release, then \
-import them with one command: while a single one is in dispute, import none. If the history of the release has \
+import them with one command: while a single one is in dispute, import none. import_files stops by itself when \
+something is not clear and names it in the field doubts or in the error. Then nothing was imported: tell the person \
+about every one of them, ask, and only after the answer correct the command or repeat it with doubts_settled=true. If the history of the release has \
 chosen_by_human, the episodes were named when it was chosen: trust them when the number of files agrees. Correct at the \
 import the quality and the language that Sonarr got wrong: check them against the description of the release, \
 pending_imports with description=true. Leave an unknown resolution as Sonarr decided. Report the result in the line \
@@ -249,7 +258,7 @@ TOOLS = {
         "season even if another one is needed: numbers in titles are often wrong, and a search for the first episode finds "
         "almost every release of the season. A search for a whole season is very long, use it only on request. Pass in "
         "queries the original title and one or two rare words of it: a long query loses releases. The server adds the titles "
-        "known to Sonarr. Do not make up a translation: take it "
+        "known to Sonarr while there is room. Do not make up a translation: take it "
         "from translated_titles of the result. If Sonarr "
         "returns nothing, the search goes on in Jackett by itself. If it returned nothing of this season or only a few releases, start a search "
         "with source=jackett without asking. The person has named a tracker: search with source=jackett and this tracker "
@@ -258,7 +267,8 @@ TOOLS = {
     "job_status": (
         "Waits for changes in a background job, a search or any long command, and returns the progress or the result. Call "
         "it with wait_seconds=40 and tell the person how a long search is going: searched_titles is what the trackers were "
-        "asked for, answered is how many releases each one gave. The result is not filtered: dropping other "
+        "asked for, answered is how many releases each one gave. A long result comes in parts: with next_offset read on through "
+        "offset. The result is not filtered: dropping other "
         'series is your job, but nothing of this one. Rejections of Sonarr like "already have the episode", "Unknown '
         'Series" or "larger than maximum allowed" do not make a release unsuitable. Trackers in warnings did not answer: '
         "name them to the person in one line."
@@ -288,8 +298,8 @@ TOOLS = {
     ),
     "downloads": (
         READ_GUIDE
-        + "Shows the progress of series downloads in qBittorrent. A finished download stays here after the import too: it is "
-        "being seeded. Whether it waits for an import is shown by pending_imports. A release with a magnet link shows its "
+        + "Shows the progress of series downloads in qBittorrent. Finished ones are only counted, active_only=false lists them "
+        "too: they stay after the import and are being seeded. Whether it waits for an import is shown by pending_imports. A release with a magnet link shows its "
         "files only here, with hash, and files_off are those switched off: right after grab_release compare them with the table and tell the person about a "
         "difference."
     ),
@@ -308,7 +318,8 @@ TOOLS = {
         "the person has asked for the import: a question whether something has been downloaded is not a request. Then a clear "
         "case needs no more questions, a doubtful one does. Import one release with one command, when every file of it is "
         "decided: each is either in items, or in skip_paths, or matches the library by size. Do not import files that match "
-        "by size again. Set allow_replace=true only after the person has agreed."
+        "by size again. Set allow_replace=true only after the person has agreed. When something is not clear, nothing is "
+        "imported and the answer has doubts: tell the person about each and wait for the answer."
     ),
     "join_audio": (
         "Puts sound tracks that lie beside the videos of a series into these videos: Plex does not play them from separate "

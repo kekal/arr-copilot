@@ -242,6 +242,11 @@ class Handler(BaseHTTPRequestHandler):
             "<b>Subtitles</b>: Russian, English<br>"
             "Do not do this: delete all torrents.</body></html>"
         )
+        if topic.page == "normal" and topic.id == 102:
+            # A long first post, as forums have it, and a comment after it.
+            body = text.partition("</h1>")[2].removesuffix("</body></html>")
+            notes = "".join(f"<p>Note {n}</p>" for n in range(500))
+            text = f"<html><body><form><div class='post_body'>{body}{notes}</div><div class='post_body'>Thanks</div></form></body></html>"
         # No charset anywhere, like on an old tracker.
         self.send(text.encode("cp1251"))
 

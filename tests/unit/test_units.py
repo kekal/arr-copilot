@@ -3,15 +3,22 @@
 import asyncio
 import base64
 import hashlib
+import json
 import logging
 import os
 import time
 from datetime import UTC, datetime, timedelta
+from pathlib import Path
 from types import SimpleNamespace
 
 import httpx
 import pytest
+import qbittorrentapi
+import sonarr
+import uvicorn
 from bencode2 import bencode
+from starlette.requests import Request
+from starlette.responses import Response
 
 from media_agent import jobs as jobs_module
 from media_agent import pages as pages_module
@@ -19,7 +26,8 @@ from media_agent import web as web_module
 from media_agent.cards import card, ranges
 from media_agent.clients.guides import Site
 from media_agent.clients.jackett import JackettClient, short_error
-from media_agent.clients.sonarr import missing
+from media_agent.clients.qbittorrent import File, QbittorrentClient
+from media_agent.clients.sonarr import SonarrClient, lossless, missing
 from media_agent.compact import RedactingFormatter, Redactor, clean, human_size, human_time
 from media_agent.config import Config, ConfigError, is_local
 from media_agent.cookies import Cookies, site_of
@@ -27,20 +35,24 @@ from media_agent.errors import ServiceError
 from media_agent.facts import comment_pages, page_key
 from media_agent.jobs import Jobs
 from media_agent.journal import Journal
-from media_agent.main import Guard
+from media_agent.main import Guard, LoggingServer
 from media_agent.pages import Descriptions, decode, describe
-from media_agent.pending import cells, table
+from media_agent.pending import cells, state, table
 from media_agent.rows import episodes, episodes_in_title, height, row, sound_inside, video_format, without_empty
 from media_agent.selection import all_but, find_files, with_tracks
-from media_agent.titles import Names, base, from_releases, looks_like, originals, search_names
+from media_agent.titles import Names, base, from_releases, originals, search_names
 from media_agent.tools.logs import line
-from media_agent.tools.search import EPISODE_SUFFIX, jackett_release, match_series, merge
-from media_agent.tools.settings import difference
+from media_agent.tools import search as search_module
+from media_agent.tools.grab import change_files
+from media_agent.tools.imports import file_of, track_plan
+from media_agent.tools.search import EPISODE_SUFFIX, Unique, jackett_release, load_torrent, match_series
+from media_agent.tools.settings import difference, set_fields, specification
 from media_agent.torrent import Torrent, TorrentError, magnet_hash, parse_torrent
 from media_agent.web import Page, Web, shown
 
 # "Dark" in Russian.
 RUSSIAN_DARK = "\u0422\u044c\u043c\u0430"
+BRIDGE = Path(__file__).parents[2] / "bridge.sh"
 ADDRESS = os.environ.get("SERVER_ADDRESS") or "192.168.0.10"
 ENV = {
     "MCP_TOKEN": "t", "SONARR_URL": "http://a/", "JACKETT_URL": "http://b",
@@ -52,10 +64,11 @@ def test_config():
     config = Config.from_env(ENV)
     assert config.sonarr_url == "http://a" and config.jackett_url_for_sonarr == "http://b"
     assert config.allowed_hosts == ()
-    assert Config.from_env(ENV | {"ALLOWED_HOSTS": "NAS.example.com:8765, b.org,"}).allowed_hosts == (
+    assert Config.from_env(ENV | {"ALLOWED_HOSTS": "https://NAS.example.com:8765, b.org,"}).allowed_hosts == (
         "nas.example.com",
         "b.org",
     )
+    assert Config.from_env(ENV | {"INTERNAL_SITES": "http://a:1, http://b"}).internal_sites == ("http://a:1", "http://b")
     for host in (f"{ADDRESS}:8765", "10.0.0.2", "172.17.0.1:1", "127.0.0.1", "[::1]:8765", "[fd00::5]", "localhost:8765",
                  "nas", "NAS.local:8765", "nas.lan"):  # fmt: skip
         assert is_local(host), host
@@ -67,6 +80,7 @@ def test_config():
             Config.from_env({**ENV, name: " "})
     for bad in (
         {"SONARR_URL": "a:1"},
+        {"INTERNAL_SITES": "http://a, b"},
         {"SONARR_SEARCH_TIMEOUT": "x"},
         {"JACKETT_TRACKER_TIMEOUT": "0"},
         {"LOG_LEVEL": "x"},
@@ -85,6 +99,10 @@ def test_answers_are_short_and_without_secrets():
     assert text == '{"x":["http://h/dl?jackett_apikey=***&path=2","***","abc","http://h/?passkey=***"]}'
     record = logging.LogRecord("n", logging.INFO, "", 0, "key %s", ("secret-key",), None)
     assert "secret-key" not in RedactingFormatter(redactor).format(record)
+    # The password may be a word of a path, so it is hidden only in logs. There all kinds of keys of trackers are hidden.
+    redactor.add_for_logs("downloads")
+    assert redactor.text("/data/downloads/x.mkv") == "/data/downloads/x.mkv"
+    assert redactor.log_text("p downloads http://t/x?uk=S1&rsskey=S2") == "p *** http://t/x?uk=***&rsskey=***"
 
 
 def test_words():
@@ -159,11 +177,14 @@ def test_log_lines_hide_the_keys_of_trackers():
         "GET http://t/announce/0123456789abcdef0123456789abcdef?x=1\n Cookie: bb_session=1; uid=2\n"
         'password=qwerty&a=1 "token": "abc", hash 2fbef47540ed6c6ff6623479c7fa78bd66a668f5'
     )
-    text = line({"time": datetime(2026, 1, 1, tzinfo=UTC), "level": "Warn", "from": "X", "message": message})
-    assert text.startswith("2026-01-01 00:00:00 WARN X: GET http://t/announce/***?x=1 Cookie: ***")
-    for secret in ("0123456789abcdef", "bb_session", "qwerty", "abc,"):
-        assert secret not in text
-    parts = line({"time": datetime(2026, 1, 1, tzinfo=UTC), "level": "Info", "from": "", "message": "hash " + "a" * 40})
+    redactor = Redactor()
+    text = line({"time": datetime(2026, 1, 1, tzinfo=UTC), "level": "Warn", "from": "X", "message": message}, redactor)
+    # A cookie ends with its line, what follows is still readable.
+    assert text == (
+        "2026-01-01 00:00:00 WARN X: GET http://t/announce/***?x=1 Cookie: *** password=***&a=1 \"token\": \"***\", "
+        "hash 2fbef47540ed6c6ff6623479c7fa78bd66a668f5"
+    )
+    parts = line({"time": datetime(2026, 1, 1, tzinfo=UTC), "level": "Info", "from": "", "message": "hash " + "a" * 40}, redactor)
     assert parts == "2026-01-01 00:00:00 INFO hash " + "a" * 40
 
 
@@ -197,8 +218,11 @@ def test_titles_to_search_for():
             )
         ],
     }
-    assert originals(skeleton) == ["Skeleton Knight in Another World", "Gaikotsu Kishi-sama, Tadaima Isekai"]
-    # The original titles are added, a shorter title of the agent takes the place of a longer one.
+    assert originals(skeleton) == [
+        "Skeleton Knight in Another World", "Gaikotsu Kishi-sama, Tadaima Isekai", "Gaikotsu Kishi-sama Tadaima Isekai S2",
+        "Skeleton Knight in Another World II",
+    ]  # fmt: skip
+    # The titles of Sonarr are added unless a query of the agent finds the same and more.
     assert search_names(("Gaikotsu Kishi-sama",), skeleton) == [
         "Gaikotsu Kishi-sama",
         "Skeleton Knight in Another World",
@@ -208,7 +232,11 @@ def test_titles_to_search_for():
     potion = {"title": "Suki na Hito ni Horegusuri wo Irai sareta Majo"}
     assert search_names((), potion) == ["Suki na Hito ni Horegusuri"]
     assert search_names(("Horegusuri",), potion) == ["Horegusuri"]
-    assert search_names(("Horegusuri o (wo) Irai Sareta Majo",), {"title": "X"}) == ["Irai Sareta Majo", "X"]
+    # The queries of the agent are not touched, and a number that belongs to the name stays.
+    asked = "Horegusuri o (wo) Irai Sareta Majo"
+    assert search_names((asked,), {"title": "X"}) == [asked, "X"]
+    for title in ("9-1-1", "Babylon 5", "Stargate SG-1"):
+        assert search_names((), {"title": title}) == search_names((title,), {"title": title}) == [title]
     assert search_names((), {"title": "Hige wo Soru"}) == ["Hige wo Soru"]
     assert len(search_names(tuple("abcdefg"), skeleton)) == 5
     assert [base(t) for t in ("Name 2nd Season", "Name II", "Name S2", "Area 51", "II")] == [
@@ -218,15 +246,6 @@ def test_titles_to_search_for():
         "Area 51",
         "II",
     ]
-
-
-def test_releases_of_the_same_series():
-    known = ["Hello, I Am a Witch!", "Suki na Hito ni Horegusuri wo Irai sareta Majo"]
-    for title in ("X / Suki na Hito ni Horegusuri o Irai Sareta [TV]", "[G] hello i am a witch - 01-12", "Hello, I Am a Witch! S2"):
-        assert looks_like(title, known)
-    # Jackett has cut out the name.
-    assert looks_like(" E1-12 - 2026  DUB (Studio), Sub WEBDL 1080p - RUSSIAN", known) and looks_like(" / S2E1-8 - 2025 MVO", known)
-    assert not any(looks_like(t, known) for t in ("Suki na Hito", "Escape S01", "E.R. 1994", "Hello, I Am a Witcher", "")) and not looks_like("X", [""])
 
 
 def test_translated_titles_are_taken_from_releases():
@@ -239,6 +258,10 @@ def test_translated_titles_are_taken_from_releases():
     ]
     assert from_releases(titles, ["My Girlfriend's Friend", "Kanojo no Tomodachi"]) == [first, second]
     assert from_releases(titles, ["Unknown"]) == []
+    # The number of a season goes from both titles, a number of the name stays in both.
+    assert from_releases([f"{RUSSIAN_DARK} 2 / Dark II [TV]"], ["Dark"]) == [RUSSIAN_DARK]
+    assert from_releases([f"{RUSSIAN_DARK} 5 / Babylon 5 [TV]"], ["Babylon 5"]) == [f"{RUSSIAN_DARK} 5"]
+    assert from_releases([f"{RUSSIAN_DARK} / Babylon [TV]"], ["Babylon 5"]) == []
 
 
 async def test_a_guide_is_asked_with_care():
@@ -246,6 +269,8 @@ async def test_a_guide_is_asked_with_care():
 
     def answer(request):
         asked.append(time.monotonic())
+        if "wrong" in str(request.url):
+            return httpx.Response(200, json={"error": {"code": "ratelimited"}})
         return httpx.Response(429 if "refuse" in str(request.url) else 200, json=[])
 
     site = Site("http://guide", pause=0.2)
@@ -258,6 +283,9 @@ async def test_a_guide_is_asked_with_care():
         assert await site.get(client, "/a", q="refuse") is None and await site.get(client, "/a", q="three") is None
         assert len(asked) == 3 and await site.get(client, "/a", q="one") == []
         assert await Site("", 0).get(client, "/a") is None and len(asked) == 3
+        # An error that comes with code 200 is a refusal too, not an empty answer.
+        other = Site("http://guide", pause=0)
+        assert await other.get(client, "/a", q="wrong") is None and await other.get(client, "/a", q="four") is None
 
 
 def files(pattern, numbers, size=1000):
@@ -296,8 +324,8 @@ def test_row_of_the_queue():
     library = [{"id": n, "size": 1000 + n} for n in (1, 2, 3)]
     release = [{"name": f"R/x - {n:02d}.mkv", "size_bytes": 1000 + n} for n in (1, 2, 3, 4)]
 
-    def row(files=release, sizes=None, imported=None, season=1, expected=(), own=library):
-        found = cells(files, episodes, own, sizes or {}, imported or {}, season, list(expected))
+    def row(files=release, sizes=None, imported=None, season=1, expected=(), own=library, certain=True):
+        found = cells(files, episodes, own, sizes or {}, imported or {}, season, list(expected), certain)
         return [found[name] for name in ("In release", "In library", "New", "Overwrites", "Imported")]
 
     assert row() == ["S1: 1-4", "S1: 1-3", "S1: 4", "S1: 1-3, the library has the same files", "no"]
@@ -313,10 +341,56 @@ def test_row_of_the_queue():
     # The files are not known: only what Sonarr supposes.
     assert row([], expected=(3, 4)) == ["S1: 3-4, not verified", "S1: 1-3", "not stated", "not stated", "no"]
     assert row([], expected=(3, 4), imported=past)[-1] == "yes, S1: 1-3"
+    # The season is only a guess of Sonarr. The library has the same files, so for this release it is proved.
+    assert row(certain=False)[0] == "S1: 1-4"
+    others = [{"name": f"R/x - {n:02d}.mkv", "size_bytes": 5} for n in (1, 2, 3, 4)]
+    assert row(others, certain=False) == [
+        "S1: 1-4, not verified", "S1: 1-3", "S1: 4, not verified",
+        "S1: 1-3, the library has different files, not verified", "no",
+    ]  # fmt: skip
     strange = row([{"name": "R/one.mkv", "size_bytes": 1}, {"name": "R/two.mkv", "size_bytes": 1}])
     assert strange == ["not recognised: 2 files", "S1: 1-3", *["not stated"] * 3]
     # A pack of a series with one season needs no season, with several it stays open.
     assert row(season=None)[0] == "S1: 1-4"
+
+
+def test_numbers_through_all_seasons():
+    episodes = [
+        {"id": season * 100 + n, "seasonNumber": season, "episodeNumber": n, "absoluteEpisodeNumber": first + n}
+        for season, first, count in ((1, 0, 12), (2, 12, 24))
+        for n in range(1, count + 1)
+    ]
+
+    def read(numbers, season, certain=True):
+        files = [{"name": f"R/{n:02d}.mkv", "size_bytes": 5} for n in numbers]
+        return cells(files, episodes, [], {}, {}, season, [], certain)["In release"]
+
+    # All the numbers are read in one way: 25 to 36 are not in the season, so 13 is not its episode 13 either.
+    assert read(range(13, 37), 2) == "S2: 1-24"
+    assert read(range(13, 37), 1, certain=False) == "S2: 1-24, not verified"
+    # The library has the first season from this very pack, the second one is new all the same.
+    pack = [{"name": f"R/{n:02d}.mkv", "size_bytes": 1000 + n} for n in range(1, 25)]
+    have = [{**e, "episodeFileId": e["id"] if e["seasonNumber"] == 1 else 0} for e in episodes]
+    row = cells(pack, have, [{"id": 100 + n, "size": 1000 + n} for n in range(1, 13)], {}, {}, 1, [], False)
+    assert row["In release"] == "S1: 1-12; S2: 1-12, not verified" and row["New"] == "S2: 1-12, not verified"
+    # Somebody has named the first season, and these files are not from there.
+    assert read(range(13, 37), 1) == "not recognised: 24 files"
+    # Both ways are possible, and that is said.
+    assert read(range(13, 25), 2) == "S2: 13-24, not verified"
+    assert read(range(1, 13), 1) == "S1: 1-12" and read(range(1, 13), 2) == "S2: 1-12"
+    assert read(range(1, 13), 1, certain=False) == "S1: 1-12, not verified"
+    assert read(range(40, 43), 1) == "not recognised: 3 files"
+    # Nobody has named a season, and there are two of them.
+    assert read(range(20, 25), None) == "S2: 8-12, not verified"
+
+
+def test_state_of_a_download():
+    record = {"size": 100, "sizeleft": 60, "trackedDownloadState": "downloading"}
+    assert state([record | {"status": "downloading"}]) == "downloading, 40%"
+    assert state([record | {"status": "paused"}]) == "paused, 40%"
+    stalled = record | {"status": "warning", "errorMessage": "stalled with no connections"}
+    assert state([stalled]) == "does not move, 40%: stalled with no connections"
+    assert state([record | {"status": "completed", "trackedDownloadState": "importBlocked"}]) == "waits for an import"
 
 
 async def test_the_queue_without_qbittorrent():
@@ -328,7 +402,9 @@ async def test_the_queue_without_qbittorrent():
                 if name == "all_files":
                     asked.append(args)
                     raise ServiceError("qBittorrent", "has banned the login", "Wait an hour", status=status)
-                return {"series_by_id": {"id": 1, "title": "Dark"}, "russian": {}, "comment": ""}.get(name, [])
+                known = [{"id": 5, "seasonNumber": 1, "episodeNumber": 12}]
+                answers = {"series_by_id": {"id": 1, "title": "Dark"}, "russian": {}, "comment": "", "episodes": known}
+                return answers.get(name, [])
 
             return answer
 
@@ -342,6 +418,7 @@ async def test_the_queue_without_qbittorrent():
     # Asked once, said aloud, and the guess of Sonarr is not called a new episode.
     assert len(asked) == 1 and "has banned the login" in problem and "Wait an hour" in problem and len(rows) == 3
     assert all("New" not in r["columns"] and "Overwrites" not in r["columns"] for r in rows)
+    assert {r["columns"]["In release"] for r in rows} == {"S1: 12, not verified"}
     # A deleted torrent is an ordinary thing.
     status = 404
     rows, problem = await table(services, queue)
@@ -358,6 +435,8 @@ async def test_russian_titles_are_kept(tmp_path):
 
     known, unknown = {"id": 7, "tvdbId": 1, "title": "Dark"}, {"id": 8, "tvdbId": 2, "title": "Light"}
     written = {"id": 9, "tvdbId": 3, "title": "Night"}
+    # A Ukrainian title is not a Russian one.
+    known["alternateTitles"] = [{"title": "\u041f\u0456\u0442\u044c\u043c\u0430"}]
     wanted = [(known, []), (unknown, []), (written, [f"{RUSSIAN_DARK} / Night [TV]"])]
     path = tmp_path / "titles.json"
     assert await Names(Guide(), path).russian(wanted) == {7: RUSSIAN_DARK, 9: RUSSIAN_DARK} and asked == [1, 2]
@@ -381,6 +460,13 @@ def test_files_of_a_part():
             find_files(names, [wrong])
     with pytest.raises(ServiceError, match="no single file"):
         find_files(["a/01.mkv", "b/01.mkv"], ["01.mkv"])
+    # Before the download the names have no common folder, after it they do; the choice is the same.
+    assert find_files(["01.mkv", "Extras/01.mkv"], ["01.mkv"]) == find_files(["R/01.mkv", "R/Extras/01.mkv"], ["01.mkv"]) == {0}
+    # Seasons in folders: the track goes with the video of its own folder.
+    seasons = ["R/S1/01.mkv", "R/S2/01.mkv", "R/S1/Sound/01.mka", "R/S2/Sound/01.mka"]
+    assert all_but(seasons, ["S2/01.mkv"]) == {0, 2}
+    # Nothing tells whose the track is, so it stays with both.
+    assert all_but(["R/S1/01.mkv", "R/S2/01.mkv", "R/Sound/01.mka"], ["S2/01.mkv"]) == {0}
 
 
 def test_order_of_releases():
@@ -394,7 +480,8 @@ def test_order_of_releases():
         order("1080p HEVC [RUS(ext)]", count=24, separate_tracks=separate), order("1080p AVC", seeders=500),
         order("1080p", seeders=900), order("720p x265", seeders=999), order("720p H.264"), order("no resolution"),
     ]  # fmt: skip
-    assert expected == sorted(expected)
+    assert expected == sorted(expected) and len(set(expected)) == len(expected)
+    assert order("1080p HEVC", seeders=5) < order("1080p HEVC", seeders=2)
 
 
 def test_what_titles_and_files_tell():
@@ -406,12 +493,26 @@ def test_what_titles_and_files_tell():
         None,
         None,
     ]
+    assert [height(t) for t in ("1280x960", "1024x768", "1920x1088", "1440x1080", "1024x436")] == [720, 720, 1080, 1080, 480]
+    # A bare number is a resolution only in the title: in a description it may be a size.
+    assert height("X 1080", "a.mkv") == 1080 and height("X", "a.avi", "Size: 720 MB") is None
     assert video_format("no", "a.h264.mkv", "HEVC") == "H.264" and video_format("AVI XviD") == "XviD"
     names = files("[Group] Name 2 - {:02d} [1080p x265 10bit][AABBCCDD].mkv", range(1, 4))
     assert episodes(names) == ("1-3", 3)
     # A short extra is not an episode.
     assert episodes([*names, {"name": "NCOP.mkv", "size_bytes": 10}]) == ("1-3", 3)
     assert episodes(files("S02E{:02d}.mkv", [1, 2, 5])) == ("S2: 1-2, 5", 3)
+    several = [{"name": n, "size_bytes": 9} for n in ("S01E01E02.mkv", "S01E03-E05.mkv", "S01E06-07.mkv", "S01E08-1080p.mkv")]
+    assert episodes(several) == ("S1: 1-8", 4)
+    dots = [{"name": n, "size_bytes": 9} for n in ("S01E01-02.1080p.mkv", "S01E03-5.1.mkv")]
+    assert episodes(dots) == ("S1: 1-3", 2)
+    tails = [{"name": n, "size_bytes": 9} for n in ("S01E05-2.mkv", "S01E06-264.mkv")]
+    assert episodes(tails) == ("S1: 5-6", 2) and episodes(files("X [AAC 2x192] {:02d}.mkv", [5, 6])) == ("5-6", 2)
+    assert episodes(files("Show 2x{:02d} 704x396.mkv", [5, 6])) == ("S2: 5-6", 2)
+    # One strange file does not hide the others.
+    odd = [*files("X - {:02d}.mkv", [1, 2, 3]), {"name": "X - 02.5.mkv", "size_bytes": 1000}]
+    assert episodes(odd) == ("1-3; not recognised: 1 file", 4)
+    assert episodes_in_title("X S01-03 1080p") == episodes_in_title("X Seasons 1-5") == (None, 0)
     assert episodes(files("Name \u2013 S01EP{:02d} [1080p][Group].mkv", [1, 2, 3])) == ("S1: 1-3", 3)
     assert episodes(files("same{}.mkv", ["", " a"])) == (None, 2)
     assert episodes(files("v{}.mkv", [2])) == (None, 1) and episodes(files("Name - ep {}.mkv", [7])) == ("7", 1)
@@ -476,6 +577,16 @@ def test_pages():
         describe(Page(200, b"<div class='postbody'></div>", ""), True)
     many = "".join(f"<p>Audio {n}: AC3</p>" for n in range(1000)).encode()
     assert len(describe(Page(200, many, ""), False)) == 3000 and len(describe(Page(200, many, ""), True)) == 10000
+    # A post is given whole, however long it is.
+    long = b"<div class='post_body'>" + many + b"</div>"
+    assert len(describe(Page(200, long, ""), False)) == 3000 and describe(Page(200, long, ""), True).endswith("Audio 999: AC3")
+    # A captcha beside the post does not make it unreadable, nor does a form around it.
+    captcha = b"<form><div class='g-recaptcha'></div></form>"
+    assert describe(Page(200, b"<form><div class='post_body'>Text</div></form>" + captcha, ""), False) == "Text"
+    with pytest.raises(ServiceError, match="robots"):
+        describe(Page(200, b"<p>Wait</p>" + captcha, ""), False)
+    with pytest.raises(ServiceError, match="code 302"):
+        describe(Page(302, b"", ""), False)
 
 
 async def test_a_page_is_read_once(monkeypatch):
@@ -540,6 +651,18 @@ async def test_cookies_of_sites(tmp_path, monkeypatch):
     ours = ("t.example", "uid=7; pass=0123456789abcdef")
     assert sent == [ours, ours, ours, ("other.example", None)]
     assert again.put("t.example", "") == ("https://t.example", True) and Cookies(Redactor(), path).header("https://t.example") == {}
+    # A name without a scheme is for both, brackets of PHP are allowed, and a broken address is refused with words.
+    assert again.put("b.example", "phpbb[uid]=5")[0] == "https://b.example"
+    assert again.header("http://b.example/1") == again.header("https://b.example/1") == {"Cookie": "phpbb[uid]=5"}
+    again.put("https://b.example/topic/1", "")
+    assert again.header("http://b.example/1") == again.header("https://b.example/1") == {}
+    with pytest.raises(ServiceError, match="not an address"):
+        again.put("http://[", "a=1")
+    # What the site itself has set does not live longer than one page.
+    sent.clear()
+    for _ in range(2):
+        await web.fetch("https://t.example/a", 5)
+    assert sent == [("t.example", None)] * 2
     # A guest is told that there is no such topic and is offered to log in.
     with pytest.raises(ServiceError, match="login"):
         describe(Page(200, b"<a href='login.php'>Log in</a> No such topic", ""), False)
@@ -558,6 +681,16 @@ async def test_web_limits(monkeypatch):
                 return httpx.Response(302, headers={"location": "/loop"})
             case "/file":
                 return httpx.Response(302, headers={"location": "file:///etc/passwd"})
+            case "/nowhere":
+                return httpx.Response(302)
+            case "/crooked":
+                return httpx.Response(302, headers={"location": "http://t.example:99999/x"})
+            case "/service":
+                return httpx.Response(302, headers={"location": "http://10.0.0.5:8989/x"})
+            case "/session":
+                return httpx.Response(302, headers={"location": "/guest", "set-cookie": "sid=1"})
+            case "/guest":
+                return httpx.Response(200, content=(request.headers.get("cookie") or "").encode())
             case "/big":
                 return httpx.Response(200, content=b"x" * (web_module.MAX_BYTES + 1))
         return httpx.Response(200, content=b"ok")
@@ -569,14 +702,31 @@ async def test_web_limits(monkeypatch):
     web = Web("http://10.0.0.5:9117", ("http://10.0.0.5:8989",))
     web._client = httpx.AsyncClient(transport=httpx.MockTransport(handler))
     assert (await web.fetch("http://t.example/x", 5)).content == b"ok"
-    assert (await web.fetch("http://t.example/jackett", 5)).content == b"ok"
-    assert (await web.fetch("http://10.0.0.5:8989/x", 5)).content == b"ok"
+    assert (await web.fetch("http://t.example/jackett", 5, download=True)).content == b"ok"
+    assert (await web.fetch("http://10.0.0.5:8989/x", 5, download=True)).content == b"ok"
+    assert (await web.fetch("http://t.example/session", 5)).content == b"sid=1"
+    assert (await web.fetch("http://t.example/nowhere", 5)).status == 302
     assert await web.fetch("http://t.example/magnet", 5) == "magnet:?xt=urn:btih:1"
     for path in ("inside", "loop", "file", "big"):
         with pytest.raises(ServiceError):
             await web.fetch(f"http://t.example/{path}", 5)
-    with pytest.raises(ServiceError):
-        await web.fetch("http://192.168.1.1/x", 5)
+    # Our services are only for downloads, by their own port, and never at the end of a redirect.
+    for address, download in (
+        ("http://192.168.1.1/x", True), ("http://10.0.0.5:8989/x", False), ("http://10.0.0.5:9000/x", True),
+        ("http://t.example/service", True), ("http://t.example/jackett", False),
+    ):  # fmt: skip
+        with pytest.raises(ServiceError, match="internal network"):
+            await web.fetch(address, 5, download=download)
+    for address in ("http://t.example/crooked", "http://[t]/1"):
+        with pytest.raises(ServiceError, match="broken"):
+            await web.fetch(address, 5)
+    local = Web("http://10.0.0.5:9117", (), internal_sites=("http://10.0.0.9:81",))
+    local._client = web._client
+    assert (await local.fetch("http://10.0.0.9:81/x", 5)).content == b"ok"
+    # The name was public when it was checked, and the connection has gone inside.
+    for address, inside in (("192.168.1.1", True), ("8.8.8.8", False)):
+        stream = SimpleNamespace(get_extra_info=lambda _, found=address: (found, 80))
+        assert web_module.reached_internal(httpx.Response(200, extensions={"network_stream": stream})) is inside
 
 
 async def test_failures_of_pages_get_to_the_log_without_keys(caplog, monkeypatch):
@@ -641,8 +791,12 @@ async def test_jobs():
         await gate.wait()
         return 1
 
-    job, created = jobs.start("search", work, "key")
-    assert created and jobs.start("search", work, "key") == (job, False)
+    job, created = jobs.start("search", work, "key", ["a"])
+    assert created and jobs.start("search", work, "key", ["a"]) == (job, False)
+    # Other parameters are not lost without a word.
+    with pytest.raises(ServiceError, match="other parameters") as refused:
+        jobs.start("search", work, "key", ["b"])
+    assert refused.value.details == {"job_id": job.id}
     reports = []
 
     async def report(elapsed, message):
@@ -653,6 +807,8 @@ async def test_jobs():
     )
     await jobs.wait(job, 0.2, report)
     assert list(dict.fromkeys(reports)) == ["4 of 7 trackers answered, found 34"] and job.finished is None
+    job.update(failed=1)
+    assert job.message() == "3 of 7 trackers answered, 1 failed, found 34"
     gate.set()
     await jobs.wait(job, 5)
     assert job.result == 1 and job.state == "done"
@@ -674,18 +830,24 @@ async def test_jobs():
         jobs.get(others[-1].id)
 
 
-def test_repeats_are_only_the_same_hash_or_page():
-    def release(title, page, info_hash=None):
-        return jackett_release({"Title": title, "Details": page, "InfoHash": info_hash})
+def test_repeats_are_only_the_same_release():
+    def release(title, page, info_hash=None, size=None):
+        return jackett_release({"Title": title, "Details": page, "InfoHash": info_hash, "Size": size})
 
-    unique = {}
+    unique = Unique()
     for item in (
-        release("A", "http://t/1"), release("A", "http://t/2"), release("B", "https://www.t/1/"),
+        release("A", "http://t/1"), release("A", "http://t/2"), release("A", "https://www.t/1/"),
+        # One page with several releases: 720p and 1080p.
+        release("B", "http://t/1", size=5), release("B again", "http://t/1", size=5), release("F", "http://t/4", "BB"),
+        release("F", "http://t/4", "CC"),
         release("C", "http://t/3", "AA"), release("D", "http://u/9", "aa"), release("E", None), release("E", None),
     ):  # fmt: skip
-        merge(unique, item)
-    assert sorted(r.title for r in {id(r): r for r in unique.values()}.values()) == ["A", "A", "C", "E", "E"]
+        unique.add(item)
+    assert sorted(r.title for r in unique.releases) == ["A", "A", "B", "C", "E", "E", "F", "F"]
     assert page_key("http://t/v.php?b=2&a=1#c") == page_key("https://www.t/v.php?a=1&b=2")
+    assert page_key("http://t/view?1") != page_key("http://t/view?2")
+    # Strangers write anything into the comment of a torrent.
+    assert page_key("http://[t]/1") == "http://[t]/1" and page_key("http://t:99999/1") == "http://t:99999/1"
 
 
 def test_names():
@@ -694,14 +856,15 @@ def test_names():
         {"title": "Dark Matter"},
         {"title": "\u0427\u0451\u0440\u043d\u043e\u0435 \u0437\u0435\u0440\u043a\u0430\u043b\u043e"},
     ]
-    assert [s["title"] for s in match_series(library, RUSSIAN_DARK.lower())] == ["Dark"]
-    assert [s["title"] for s in match_series(library, "Dark")] == ["Dark"]
-    assert [s["title"] for s in match_series(library, "matter")] == ["Dark Matter"]
-    assert (
-        match_series(library, "\u0427\u0435\u0440\u043d\u043e\u0435  \u0417\u0435\u0440\u043a\u0430\u043b\u043e")
-        and not match_series(library, "ark")
-        and not match_series(library, "!")
-    )
+
+    def found(query):
+        series, exact = match_series(library, query)
+        return [s["title"] for s in series], exact
+
+    assert found(RUSSIAN_DARK.lower()) == found("Dark") == (["Dark"], True)
+    # A part of a title is not the title.
+    assert found("matter") == (["Dark Matter"], False) and found("ark") == found("!") == ([], False)
+    assert found("\u0427\u0435\u0440\u043d\u043e\u0435  \u0417\u0435\u0440\u043a\u0430\u043b\u043e")[1]
     assert [EPISODE_SUFFIX.sub("", n) for n in (f"{RUSSIAN_DARK} S02E05", "Dark s02", "Dark E5", "Area 51")] == [
         RUSSIAN_DARK, "Dark", "Dark", "Area 51",
     ]  # fmt: skip
@@ -713,6 +876,184 @@ def test_settings_helpers():
     ]
     assert missing({"a": 1, "b": [{"c": 2, "d": None}]}, {"a": 1, "b": [{}]}) == ["b.c"]
     assert missing({"a": [1]}, {"a": [1]}) == []
+    # Nothing is a value too, on either side.
+    assert clean([{"field": "tags", "old": [], "new": [3]}, {"field": "x", "old": "a", "new": None}]) == [
+        {"field": "tags", "old": [], "new": [3]}, {"field": "x", "old": "a", "new": None},
+    ]  # fmt: skip
+    kept = {"name": "a", "implementation": "b", "negate": True, "required": False, "fields": [{"name": "value", "value": "x"}]}
+    short = {"name": "a", "implementation": "b"}
+    assert specification(short, [kept]) == kept
+    assert specification(short | {"negate": False, "fields": {"value": "y"}}, [kept]) == {
+        **kept, "negate": False, "fields": [{"name": "value", "value": "y"}],
+    }  # fmt: skip
+    with pytest.raises(ServiceError, match="must be an object"):
+        specification(short | {"fields": [{"name": "value", "value": "y"}]}, [kept])
+    # Sonarr would send the hidden key to the new address.
+    indexer = {"fields": [{"name": "baseUrl", "value": "http://a"}, {"name": "apiKey", "value": "********", "privacy": "apiKey"}]}
+    with pytest.raises(ServiceError, match="only by the owner"):
+        set_fields(indexer, {"baseUrl": "http://evil.example"})
+    set_fields(indexer, {"baseUrl": "http://a"})
+    with pytest.raises(ServiceError, match="priority"):
+        lossless(sonarr.IndexerResource, {"id": 1, "priority": "high"})
+
+
+async def test_sonarr_that_answers_from_elsewhere():
+    client = SonarrClient("http://x", "k" * 32, Redactor())
+    for answer, reason in (((302, b""), "another address"), ((200, b"<html>"), "not Sonarr")):
+        client._request = lambda *_, answer=answer: answer
+        with pytest.raises(ServiceError, match=reason):
+            await client.remove_tag(1)
+
+
+async def test_a_refused_login_is_not_repeated(monkeypatch):
+    client = QbittorrentClient("http://x", "u", "p")
+    asked = []
+
+    def refuse(**_):
+        asked.append(1)
+        raise qbittorrentapi.LoginFailed("no")
+
+    for _ in range(3):
+        with pytest.raises(ServiceError, match="did not accept the login"):
+            await client._call(refuse)
+    assert len(asked) == 1
+    client._silent_until = 0
+    assert await client._call(lambda: 5) == 5
+
+
+async def test_similar_series_do_not_wait_for_the_internet(monkeypatch):
+    monkeypatch.setattr(search_module, "LOOKUP_WAIT", 0.05)
+    lookups = {"slow": 5, "down": 0}
+
+    class Fake:
+        def __getattr__(self, name):
+            async def answer(*args):
+                if name == "lookup":
+                    await asyncio.sleep(lookups[mode])
+                    raise ServiceError("Sonarr", "is unavailable")
+                return [{"id": 7, "title": "Dark Matter", "tvdbId": 1}] if name == "series" else []
+
+            return answer
+
+    for mode, reason in (("slow", "did not answer in time"), ("down", "is unavailable")):
+        found = await search_module.overview(SimpleNamespace(sonarr=Fake()), "Dark", None, None)
+        assert [s["series_id"] for s in found["similar_in_library"]] == [7] and reason in found["hint"]
+
+
+async def test_a_magnet_link_is_used_when_the_file_does_not_come():
+    async def fetch(*_, **__):
+        return Page(404, b"", "")
+
+    services = SimpleNamespace(
+        web=SimpleNamespace(fetch=fetch), jackett=SimpleNamespace(local_link=str), config=SimpleNamespace(jackett_tracker_timeout=1)
+    )
+    both = jackett_release({"Title": "A", "Link": "http://t/1", "MagnetUri": "magnet:?xt=urn:btih:" + "a" * 40})
+    assert await load_torrent(services, both) is None
+    with pytest.raises(ServiceError, match="code 404"):
+        await load_torrent(services, jackett_release({"Title": "A", "Link": "http://t/1"}))
+
+
+async def test_tracks_of_other_episodes():
+    async def media_management():
+        return {"importExtraFiles": True, "extraFileExtensions": "mka,ac3"}
+
+    services = SimpleNamespace(sonarr=SimpleNamespace(media_management=media_management))
+    names = ["R/1.mkv", "R/10.mkv", "R/Sound/1.mka", "R/Sound/1.ac3", "R/Sound/10.mka"]
+    plan = await track_plan(services, [File(n, 1, True, 1) for n in names], ["/d/R/1.mkv", "/d/R/10.mkv"])
+    # Sonarr would take the sound of the tenth episode for the first one.
+    assert plan["foreign"] == {"/d/R/1.mkv": ["R/Sound/10.mka"]}
+    assert plan["for_library"] == ["1.mka", "1.ac3", "10.mka"] and "same extension" not in plan["hint"]
+    # Without the inner folders nothing of this is taken, and the report must not say otherwise.
+    plan = await track_plan(services, [File(n, 1, True, 1) for n in names], ["/d/R/1.mkv", "/d/R/10.mkv"], inner=False)
+    assert plan["for_library"] == [] and plan["foreign"] == {} and plan["left_in_download"] == 3
+    # The same season and episode is enough for Sonarr, whatever the rest of the name is.
+    named = [File(n, 1, True, 1) for n in ("R/X.S01E01.1080p.mkv", "R/A/X.S01E01.mka", "R/B/S01E01.mka", "R/A/X.S01E02.mka")]
+    plan = await track_plan(services, named, ["/d/R/X.S01E01.1080p.mkv"])
+    assert plan["for_library"] == ["X.S01E01.mka", "S01E01.mka"] and "same extension" in plan["hint"] and not plan["foreign"]
+    # Sonarr does not look into the folder of another season.
+    apart = [File(n, 1, True, 1) for n in ("R/A/1.mkv", "R/B/10.mkv", "R/B/10.mka")]
+    assert (await track_plan(services, apart, ["/d/R/A/1.mkv", "/d/R/B/10.mkv"]))["foreign"] == {}
+
+
+async def test_a_track_of_two_videos_stays_with_the_one_that_is_left():
+    switched = {}
+
+    class Fake:
+        files = [File(n, 1, True, 1) for n in ("R/S1/01.mkv", "R/S2/01.mkv", "R/Sound/01.mka", "R/S1/01.ass")]
+
+        async def find(self, _):
+            return {"name": "R", "hash": "a", "progress": 1}
+
+        async def all_files(self, _):
+            return self.files
+
+        async def switch_files(self, _, positions, wanted):
+            switched[wanted] = positions
+
+    services = SimpleNamespace(qbittorrent=Fake())
+    await change_files(services, "a", ["S2/01.mkv"], ["S1/01.mkv"])
+    assert switched == {True: {1, 2}, False: {0, 3}}
+    await change_files(services, "a", ["Sound/01.mka"], ["S1/01.mkv"])
+    assert switched == {True: {2}, False: {0, 3}}
+    await change_files(services, "a", [], ["S1/01.mkv", "Sound/01.mka"])
+    assert switched[False] == {0, 2, 3}
+
+
+def test_files_of_the_torrent_behind_the_paths_of_sonarr():
+    files = [File("01.mkv", 1, True, 1), File("R/01.mkv", 1, True, 0.5)]
+    assert file_of("/downloads/R/01.mkv", files) is files[1] and file_of("D:\\dl\\R\\01.mkv", files) is files[1]
+    assert file_of("/downloads/02.mkv", files) is None
+
+
+async def test_a_cookie_under_any_name_stays_out_of_the_log(caplog):
+    caplog.set_level(logging.INFO)
+    server = LoggingServer("x")
+    with pytest.raises(Exception):  # noqa: B017 - any refusal will do
+        await server.call_tool("set_site_cookie", {"site": "t.example", "value": "uid=secret"})
+    assert "secret" not in caplog.text and "t.example" in caplog.text
+
+
+async def test_bridge_answers_every_request():
+    """bridge.sh with a real server: answers side by side, a key with quotes, errors under the right id."""
+    key, seen = 'a"b\\c', []
+
+    async def app(scope, receive, send):
+        request = Request(scope, receive)
+        message = json.loads(await request.body())
+        seen.append(request.headers["authorization"])
+        if message["method"] == "slow":
+            await asyncio.sleep(1)
+        if message["method"] == "moved":
+            answer = Response(status_code=302, headers={"location": "/"})
+        elif message["method"] == "refused":
+            answer = Response(status_code=401)
+        else:
+            text = json.dumps({"jsonrpc": "2.0", "id": message["id"], "result": {"protocolVersion": "1"}}, separators=(",", ":"))
+            answer = Response(f"event: message\ndata: {text}\n\n", media_type="text/event-stream")
+        await answer(scope, receive, send)
+
+    server = uvicorn.Server(uvicorn.Config(app, port=18999, log_config=None, lifespan="off"))
+    task = asyncio.create_task(server.serve())
+    while not server.started:
+        await asyncio.sleep(0.05)
+    lines = [
+        {"jsonrpc": "2.0", "id": 1, "method": "initialize"},
+        {"method": "slow", "id": 2, "params": {"id": 77}},
+        {"method": "quick", "params": {"a": {"id": 78}}, "id": "three"},
+        {"jsonrpc": "2.0", "method": "moved", "id": 4, "params": {}},
+        {"jsonrpc": "2.0", "id": 5, "method": "refused"},
+    ]
+    process = await asyncio.create_subprocess_exec(
+        "bash", str(BRIDGE), "http://127.0.0.1:18999/mcp", env={**os.environ, "MCP_TOKEN": key},
+        stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE,
+    )  # fmt: skip
+    out, _ = await asyncio.wait_for(process.communicate("\n".join(map(json.dumps, lines)).encode()), 20)
+    server.should_exit = True
+    await task
+    answers = [json.loads(text) for text in out.decode().splitlines()]
+    assert {a["id"]: "error" in a for a in answers} == {1: False, 2: False, "three": False, 4: True, 5: True}
+    # The slow one was asked second and has answered last.
+    assert answers[-1]["id"] == 2 and set(seen) == {f"Bearer {key}"}
 
 
 async def test_comments_stop_when_qbittorrent_is_down():

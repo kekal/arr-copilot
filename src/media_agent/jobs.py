@@ -25,6 +25,9 @@ Reporter = Callable[[float, str], Awaitable[None]]
 class Job:
     kind: str
     key: Any = None
+    arguments: Any = None
+    # Somebody has got the id and will come back for the result.
+    shown: bool = False
     id: str = field(default_factory=lambda: secrets.token_hex(4))
     stage: str = "running"
     state: str = "running"
@@ -72,7 +75,8 @@ class Job:
                 return f"Sonarr is searching, elapsed: {passed}"
             case "jackett_search":
                 done, total = c.get("trackers_done", 0), c.get("trackers_total", 0)
-                return f"{done} of {plural(total, 'tracker')} answered, found {c.get('found', 0)}"
+                failed = f", {c['failed']} failed" if c.get("failed") else ""
+                return f"{done - c.get('failed', 0)} of {plural(total, 'tracker')} answered{failed}, found {c.get('found', 0)}"
             case "reading_details":
                 return f"Read {c.get('read', 0)} of {plural(c.get('total', 0), 'release')}"
             case "regrab_search":
@@ -106,14 +110,24 @@ class Jobs:
     def __init__(self) -> None:
         self._jobs: dict[str, Job] = {}
 
-    def start(self, kind: str, work: Callable[[Job], Awaitable[Any]], key: Any = None) -> tuple[Job, bool]:
-        """Start the work, or return the same job if it is already running."""
+    def start(
+        self, kind: str, work: Callable[[Job], Awaitable[Any]], key: Any = None, arguments: Any = None
+    ) -> tuple[Job, bool]:
+        """Start the work, or return the same job if it is already running. The same job with other arguments is refused."""
         self._purge()
         if key is not None:
             for job in self._jobs.values():
                 if job.finished is None and (job.kind, job.key) == (kind, key):
+                    if job.arguments != arguments:
+                        job.shown = True
+                        raise ServiceError(
+                            "Server",
+                            f"{kind} is still running with other parameters, this command was not carried out",
+                            "Wait for the end of that one through job_status, look at its result, then repeat this one if needed",
+                            job_id=job.id,
+                        )
                     return job, False
-        job = Job(kind, key)
+        job = Job(kind, key, arguments)
         self._jobs[job.id] = job
         # A task of its own: closing the client connection does not cancel it.
         job.task = asyncio.create_task(self._run(job, work))
@@ -163,7 +177,12 @@ class Jobs:
         self._purge()
         job = self._jobs.get(job_id)
         if job is None:
-            raise ServiceError("Server", "The job is not found, start the search again", "Call search_start")
+            raise ServiceError(
+                "Server",
+                "The job is not found: it ended long ago or the server was restarted",
+                "A search: start it again. Any other command may have been carried out: first look at downloads, "
+                "pending_imports or series_overview",
+            )
         return job
 
     def _purge(self) -> None:

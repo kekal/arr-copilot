@@ -82,7 +82,8 @@ async def test_indexer_priority_keeps_the_key(agent, stand, dark, indexer):
     # The key is hidden even from us; the tracker still gets the real one.
     await stand.tracker()
     await agent.search(dark, source="sonarr")
-    assert all("apikey=stand-indexer-key" in r for r in await stand.tracker_requests() if "/torznab" in r)
+    asked = [r for r in await stand.tracker_requests() if "/torznab" in r]
+    assert asked and all("apikey=stand-indexer-key" in r for r in asked)
 
 
 async def test_refused_changes(agent, stand, indexer):
@@ -93,6 +94,10 @@ async def test_refused_changes(agent, stand, indexer):
     )
     assert "priority" in (await agent.fail("update_sonarr_settings", **base, changes={"nosuch": 1}))["options"]
     await agent.fail("update_sonarr_settings", **base, changes={})
+    moved = await agent.fail("update_sonarr_settings", **base, changes={"fields": {"baseUrl": "http://evil.example"}})
+    assert "only by the owner" in moved["error"]
+    # A value that cannot be written is refused at the preview already.
+    assert "priority" in (await agent.fail("update_sonarr_settings", **base, changes={"priority": "high"}))["error"]
     await agent.fail("update_sonarr_settings", section="quality_profiles", changes={"name": "new"})
     missing = {"formatItems": {"No such format": 1}}
     failed = await agent.fail("update_sonarr_settings", section="quality_profiles", id=1, changes=missing)

@@ -1,7 +1,6 @@
 """Every library function the server calls, on the real services: one success and one failure."""
 
 import inspect
-import os
 
 import pytest
 
@@ -153,7 +152,3 @@ async def test_jackett(stand):
             await bad.trackers()
     with pytest.raises(ServiceError):
         await client.search("nosuch", "x", 30)
-
-
-def test_the_environment_is_the_stand():
-    assert "172.17.0.1" in os.environ["SONARR_URL"]

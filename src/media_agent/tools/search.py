@@ -1,9 +1,11 @@
 """guide, series_overview, search_start, job_status, release_details."""
 
 import asyncio
+import logging
 import re
 from collections import Counter
 from dataclasses import dataclass, field
+from functools import cached_property
 from textwrap import shorten
 from typing import Annotated, Any, Literal
 
@@ -19,15 +21,15 @@ from ..jobs import MAX_WAIT, Job
 from ..pages import LOGIN_ERROR
 from ..rows import row, without_empty
 from ..services import Services, reporter
-from ..titles import base, from_guides, from_releases, known_titles, looks_like, search_names, simple
+from ..titles import base, from_guides, from_releases, known_titles, search_names, simple
 from ..torrent import Torrent, TorrentError, magnet_hash, parse_torrent
 
+log = logging.getLogger(__name__)
 PARALLEL_TRACKERS = 4
 LIBRARY_PAGE = 50
 MAX_DETAILS = 12
-MAX_LEFT_OUT = 30
-# Sonarr does not see releases with unusual titles, so a short list from it is not the whole choice.
-ENOUGH = 10
+MAX_LEFT_OUT = 100
+LOOKUP_WAIT = 10
 KEEP_ALL = "Drop only other series. Open every release of this one with release_details, the choice is up to the person"
 NO_VIDEO = "the release has no video files"
 READ = ToolAnnotations(read_only_hint=True, destructive_hint=False, idempotent_hint=True)
@@ -57,6 +59,10 @@ class Release:
     torrent: bytes | None = None
     magnet: str | None = None
 
+    @cached_property
+    def page_key(self) -> str | None:
+        return facts.page_key(self.page) if self.page else None
+
     def fact(self) -> dict:
         result = {
             "release_id": self.id,
@@ -73,7 +79,8 @@ class Release:
             raw = self.raw
             episodes = raw.get("mappedEpisodeNumbers") or raw.get("episodeNumbers")
             guess = {
-                "season": raw.get("mappedSeasonNumber") or raw.get("seasonNumber"),
+                # Zero is a season too, the one of special episodes.
+                "season": raw["seasonNumber"] if raw.get("mappedSeasonNumber") is None else raw["mappedSeasonNumber"],
                 "episodes": episodes or raw.get("absoluteEpisodeNumbers"),
                 "full_season": raw.get("fullSeason") or None,
             }
@@ -97,8 +104,7 @@ class Search:
     # The titles the trackers were asked for, and translated ones for another search.
     searched: list[str] = field(default_factory=list)
     translated: dict[str, list[str]] = field(default_factory=dict)
-    # Every title of the series, and the rows of the releases opened so far.
-    titles: list[str] = field(default_factory=list)
+    # The rows of the releases opened so far.
     rows: dict[str, dict] = field(default_factory=dict)
 
     def add(self, release: Release) -> None:
@@ -218,7 +224,9 @@ def register(mcp: MCPServer, services: Services) -> None:
             Field(description='Releases of another search for the same table: {"job_id": ["release_id"]}'),
         ] = None,
     ) -> CallToolResult:
-        wanted = {job_id: release_ids, **{k: v for k, v in (more or {}).items() if k != job_id}}
+        wanted = {job_id: release_ids}
+        for other, ids in (more or {}).items():
+            wanted[other] = [*wanted.get(other, []), *ids]
         return await services.run(ctx, "release_details", lambda job: details(services, job, wanted, full_text))
 
 
@@ -238,9 +246,26 @@ async def overview(
                 result["next_offset"] = offset + LIBRARY_PAGE
             return result
         library = await sonarr.series()
-        found = match_series(library, query)
-        if not found:
-            return await suggestions(services, query, library)
+        found, exact = match_series(library, query)
+        if not exact:
+            # "Dark Matter" is not "Dark": whether it is the one the person means is for the agent to decide.
+            if not found:
+                return await suggestions(services, query, library)
+            similar = {"similar_in_library": await cards(services, found[:10])}
+            hint = (
+                "No series of the library has exactly this title, similar_in_library have it as a part. If one of them is meant, "
+                "use its series_id. If not, "
+            )
+            try:
+                # The library is known without the lookup, which needs the internet and may be silent for a minute.
+                async with asyncio.timeout(LOOKUP_WAIT):
+                    other = await suggestions(services, query, library)
+            except (ServiceError, TimeoutError) as error:
+                reason = error.reason if isinstance(error, ServiceError) else "it did not answer in time"
+                return similar | {"hint": f"{hint}repeat later: Sonarr could not look for other series, {reason}"}
+            if "matches" in other:
+                return similar | other | {"hint": f"{hint}look at matches. {other['hint']}"}
+            return similar | other | {"hint": f"{hint}look at options, if there are any, and ask the person before adding anything"}
         if len(found) > 1:
             return {
                 "matches": await cards(services, found[:10]),
@@ -323,11 +348,11 @@ def season_counts(series: dict) -> list[dict]:
     ]
 
 
-def match_series(library: list[dict], query: str) -> list[dict]:
-    """Exact titles first; otherwise every series that has the words in one of its titles."""
+def match_series(library: list[dict], query: str) -> tuple[list[dict], bool]:
+    """Series with exactly this title and true; otherwise those that have the words in one of their titles and false."""
     wanted = simple(query)
     if not wanted:
-        return []
+        return [], False
     exact, partial = [], []
     for series in library:
         titles = {simple(t) for t in known_titles(series)}
@@ -335,7 +360,7 @@ def match_series(library: list[dict], query: str) -> list[dict]:
             exact.append(series)
         elif any(f" {wanted} " in f" {title} " for title in titles):
             partial.append(series)
-    return exact or partial
+    return exact or partial, bool(exact)
 
 
 async def translated_query(services: Services, query: str, library: list[dict]) -> tuple[list[dict], list[dict]]:
@@ -344,12 +369,14 @@ async def translated_query(services: Services, query: str, library: list[dict]) 
     wanted = simple(query)
     # A guide also returns everything that merely looks alike.
     ids = [i["tvdb_id"] for i in by_name if any(wanted in simple(t) for t in i["translated"])]
-    originals = [base(i["original"]) for i in anime if wanted in simple(i["translated"])]
+    # The guide lists every season apart, "Name 2nd Season"; the title as it is goes first.
+    originals = [t for i in anime if wanted in simple(i["translated"]) for t in (i["original"], base(i["original"]))]
     own = [s for s in library if s["tvdbId"] in ids]
-    own += [s for title in dict.fromkeys(originals) for s in match_series(library, title) if s not in own]
+    own += [s for title in dict.fromkeys(originals) for s in match_series(library, title)[0] if s not in own]
     if own:
         return own[:5], []
-    terms = [f"tvdb:{i}" for i in ids[:2]] + list(dict.fromkeys(originals))[:1]
+    # Both forms of the first title: Sonarr knows a series, not its second season, but a number may belong to the name.
+    terms = [f"tvdb:{i}" for i in ids[:2]] + list(dict.fromkeys(reversed(originals[:2])))
     looked = await asyncio.gather(*(services.sonarr.lookup(term) for term in terms))
     return [], [series for found in looked for series in found[:1]]
 
@@ -433,12 +460,12 @@ async def search(
                 raise
             job.warnings.append(f"Sonarr: {error.reason}")
         if result.releases:
-            few = sum(looks_like(r.title, known_titles(series)) for r in result.releases.values()) < ENOUGH
             job.hint = KEEP_ALL + (
-                ". Sonarr has shown only a few of this series, trackers usually have more: search with source=jackett too"
-                if few
-                else ". If there is nothing of this season, start a search with source=jackett"
+                ". If fewer than ten of them are of this series, search with source=jackett too: Sonarr does not see "
+                "releases with unusual titles"
             )
+        elif job.warnings:
+            job.hint = "Sonarr did not answer, going on in Jackett"
         elif source == "auto":
             job.hint = "Sonarr found nothing, going on in Jackett"
         else:
@@ -446,10 +473,11 @@ async def search(
     if source == "jackett" or (source == "auto" and not result.releases):
         result.searched = search_names(names, series)
         job.details["searched_titles"] = result.searched
+        before = "" if source != "auto" else "Sonarr did not answer" if job.warnings else "Sonarr found nothing"
         found = await jackett_search(services, job, tuple(result.searched), trackers)
         for release in found:
             result.add(release)
-        job.hint = ("Sonarr found nothing, these releases are from Jackett. " if source == "auto" else "") + (
+        job.hint = (f"{before}, these releases are from Jackett. " if before else "") + (
             KEEP_ALL if found else "Nothing found, try other titles in queries"
         )
     # What the trackers themselves write is worth more than a guide, so a guide is asked only without that.
@@ -458,7 +486,6 @@ async def search(
         "from_releases": written,
         "from_guides": [] if written else await from_guides(services.guides, series),
     }
-    result.titles = [*known_titles(series), *written, *result.translated["from_guides"]]
     for release in result.releases.values():
         keys = [facts.page_key(release.page) if release.page else None, release.hash]
         known = [previous[key] for key in keys if key in previous]
@@ -514,7 +541,7 @@ async def jackett_search(
         trackers = [t for t in trackers if t["id"] in wanted]
     if not trackers:
         raise ServiceError("Jackett", "has no trackers set up for the search", "The owner adds trackers in Jackett")
-    unique: dict[str, Release] = {}
+    unique = Unique()
     failed = done = 0
     answered: dict[str, int] = {}
     waiting = [t["name"] for t in trackers]
@@ -528,13 +555,14 @@ async def jackett_search(
         async with gate:
             timeout = services.config.jackett_tracker_timeout
             try:
-                async with asyncio.timeout(timeout):
-                    for name in names:
+                for name in names:
+                    # Each title has the whole time: a slow tracker still answers all of them.
+                    async with asyncio.timeout(timeout):
                         rows, problem = await services.jackett.search(tracker["id"], name, timeout)
-                        if problem:
-                            raise ServiceError("Jackett", problem)
-                        for raw in rows:
-                            own.add(id(merge(unique, jackett_release(raw))))
+                    if problem:
+                        raise ServiceError("Jackett", problem)
+                    for raw in rows:
+                        own.add(id(unique.add(jackett_release(raw))))
                 answered[tracker["name"]] = len(own)
             except TimeoutError:
                 failed += 1
@@ -547,14 +575,14 @@ async def jackett_search(
                 answered[tracker["name"]] = len(own)
             waiting.remove(tracker["name"])
             done += 1
-            job.update(trackers_done=done, found=len(set(map(id, unique.values()))))
+            job.update(trackers_done=done, failed=failed, found=len(unique.releases))
 
     await asyncio.gather(*(one(tracker) for tracker in trackers))
-    if failed == len(trackers) and not unique:
+    if failed == len(trackers) and not unique.releases:
         raise ServiceError(
             "Jackett", "no tracker answered: " + "; ".join(job.warnings), "Check the trackers in Jackett"
         )
-    releases = list({id(r): r for r in unique.values()}.values())
+    releases = unique.releases
     # TV first and newest first; the rest stays at the end, nothing is hidden.
     releases.sort(key=lambda r: r.date or "", reverse=True)
     releases.sort(key=lambda r: not r.is_tv)
@@ -563,14 +591,36 @@ async def jackett_search(
     return releases
 
 
-def merge(unique: dict[str, Release], release: Release) -> Release:
-    """Only the same hash or the same page is a repeat; similar titles are not. Returns the one that stays."""
-    keys = [f"hash:{release.hash}"] if release.hash else []
-    keys += [f"page:{facts.page_key(release.page)}"] if release.page else []
-    known = next((unique[key] for key in keys if key in unique), release)
-    for key in keys or [f"object:{id(release)}"]:
-        unique.setdefault(key, known)
-    return known
+def same_release(one: Release, other: Release) -> bool:
+    """Only the same hash is a repeat for certain. One page may hold several releases, 720p and 1080p, so without a hash
+    the title or the size must agree too."""
+    if one is other:
+        return True
+    if one.hash and other.hash:
+        return one.hash == other.hash
+    if not one.page or one.page_key != other.page_key:
+        return False
+    return one.title == other.title or (bool(one.size) and one.size == other.size)
+
+
+class Unique:
+    """Releases without repeats. A search may give a thousand, so only those with the same hash or page are compared."""
+
+    def __init__(self) -> None:
+        self.releases: list[Release] = []
+        self._near: dict[str, list[Release]] = {}
+
+    def add(self, release: Release) -> Release:
+        """Returns the one that stays: this release, or the same one that was here before."""
+        keys = [key for key in (release.hash, release.page_key) if key]
+        for key in keys:
+            for known in self._near.get(key, []):
+                if same_release(known, release):
+                    return known
+        self.releases.append(release)
+        for key in keys:
+            self._near.setdefault(key, []).append(release)
+        return release
 
 
 def jackett_release(raw: dict) -> Release:
@@ -624,12 +674,12 @@ async def details(services: Services, job: Job, wanted: dict[str, list[str]], fu
         for release_id in dict.fromkeys(release_ids)
     ]
     # The same release found twice: Sonarr remembers the episodes of its own one, so that one stays.
-    unique: dict[str, tuple[str, Release]] = {}
-    for job_id, release in sorted(picked, key=lambda p: p[1].source != "sonarr"):
-        keys = [release.hash, facts.page_key(release.page) if release.page else None]
-        if not any(key in unique for key in keys if key):
-            unique |= dict.fromkeys([key for key in keys if key] or [f"{job_id} {release.id}"], (job_id, release))
-    releases = list({id(release): (job_id, release) for job_id, release in unique.values()}.values())
+    opened = Unique()
+    releases = [
+        (job_id, release)
+        for job_id, release in sorted(picked, key=lambda p: p[1].source != "sonarr")
+        if opened.add(release) is release
+    ]
     if len(releases) > MAX_DETAILS:
         raise ServiceError("Server", f"more than {MAX_DETAILS} releases at once", "Take them in parts: every answer has the table of all releases opened so far, name all the searches")
     job.update("reading_details", read=0, total=len(releases))
@@ -656,8 +706,8 @@ async def details(services: Services, job: Job, wanted: dict[str, list[str]], fu
     hint = "Show table as it is, every row and every column of it, and fill in Translation and Subtitles"
     if left_out:
         hint = (
-            "Not finished: left_out are releases that look like this series and were not opened. Open those of this "
-            "season too, then show the table of the last answer. " + hint
+            "left_out are the releases of these searches that were not opened, other series among them. Look through the "
+            "titles: open every one of this series and season, then show the table of the last answer. " + hint
         )
     return {
         "table": table,
@@ -669,19 +719,13 @@ async def details(services: Services, job: Job, wanted: dict[str, list[str]], fu
 
 
 def whole_table(services: Services, job_ids: list[str]) -> tuple[list[dict], list[dict]]:
-    """All releases opened so far in these searches, sorted, and those of the same series that were not opened."""
-
-    def keys(job_id: str, release: Release) -> set[str]:
-        page = facts.page_key(release.page) if release.page else None
-        return {key for key in (release.hash, page) if key} or {f"{job_id} {release.id}"}
-
+    """All releases opened so far in these searches, sorted, and all that were not: which of them matter is not judged here."""
     everything = [(job_id, found, r) for job_id in job_ids for found in [get_search(services, job_id)] for r in found.releases.values()]
     everything.sort(key=lambda item: item[2].source != "sonarr")
-    seen: set[str] = set()
+    seen = Unique()
     rows = []
     for job_id, found, release in everything:
-        if release.id in found.rows and not keys(job_id, release) & seen:
-            seen |= keys(job_id, release)
+        if release.id in found.rows and seen.add(release) is release:
             if found.rows[release.id]["video"]:
                 rows.append((job_id, release, found.rows[release.id]))
     rows.sort(key=lambda item: item[2]["_order"])
@@ -692,17 +736,26 @@ def whole_table(services: Services, job_ids: list[str]) -> tuple[list[dict], lis
     ]
     left_out = []
     for job_id, found, release in everything:
-        if not keys(job_id, release) & seen and looks_like(release.title, found.titles):
-            seen |= keys(job_id, release)
+        if release.id not in found.rows and seen.add(release) is release:
             left_out.append({"job_id": job_id, "release_id": release.id, "title": release.title})
     return table, left_out
 
 
 async def load_torrent(services: Services, release: Release) -> Torrent | None:
     """Fill release.torrent or release.magnet; None means there is only a magnet link."""
+    try:
+        return await load_file(services, release)
+    except ServiceError as error:
+        if not release.magnet:
+            raise
+        log.info("%s: %s, the magnet link is used instead", release.title, error.reason)
+        return None
+
+
+async def load_file(services: Services, release: Release) -> Torrent | None:
     if release.torrent is None and release.link:
         answer = await services.web.fetch(
-            services.jackett.local_link(release.link), services.config.jackett_tracker_timeout
+            services.jackett.local_link(release.link), services.config.jackett_tracker_timeout, download=True
         )
         if isinstance(answer, str):
             release.magnet, release.link = answer, None
@@ -717,6 +770,7 @@ async def load_torrent(services: Services, release: Release) -> Torrent | None:
             except TorrentError as error:
                 raise ServiceError("Tracker", str(error), "Choose another release") from error
             release.torrent = answer.content
+            release.hash = release.hash or torrent.hash
             return torrent
     if release.torrent is not None:
         return parse_torrent(release.torrent)

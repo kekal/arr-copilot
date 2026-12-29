@@ -35,6 +35,8 @@ CMD ["python", "-m", "media_agent.main"]
 FROM runtime AS test
 USER root
 RUN pip install --no-cache-dir pytest==9.0.2 pytest-asyncio==1.3.0
+# For the test of bridge.sh.
+RUN apt-get update && apt-get install -y --no-install-recommends curl && rm -rf /var/lib/apt/lists/*
 WORKDIR /work
 
 # The last stage is the default one.

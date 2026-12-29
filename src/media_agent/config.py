@@ -38,7 +38,9 @@ class Config:
     shikimori_url: str = ""
     wikidata_url: str = ""
     guide_pause: float = 5
-    # A folder that survives a restart, for the cookies of sites; empty = only in memory.
+    # Sites in the local network whose pages and files may be opened, scheme, name and port. Usually there are none.
+    internal_sites: tuple[str, ...] = ()
+    # A folder that survives a restart, for the cookies of sites and the Russian titles; empty = only in memory.
     state_folder: str = ""
     log_level: str = "INFO"
     port: int = 8765
@@ -72,7 +74,8 @@ class Config:
         urls["JACKETT_URL_FOR_SONARR"] = text("JACKETT_URL_FOR_SONARR", urls["JACKETT_URL"]).rstrip("/")
         if text("FLARESOLVERR_URL"):
             urls["FLARESOLVERR_URL"] = text("FLARESOLVERR_URL").rstrip("/")
-        for name, url in urls.items():
+        sites = tuple(filter(None, (site.strip() for site in text("INTERNAL_SITES").split(","))))
+        for name, url in [*urls.items(), *(("INTERNAL_SITES", site) for site in sites)]:
             if not url.startswith(("http://", "https://")):
                 raise ConfigError(f"{name}: the address must begin with http:// or https://")
         guides = text("TITLE_GUIDES", "on").lower() not in ("off", "no", "false", "0")
@@ -98,15 +101,17 @@ class Config:
             guide_pause=seconds("GUIDE_PAUSE", 5),
             shikimori_url=text("SHIKIMORI_URL", "https://shikimori.io") if guides else "",
             wikidata_url=text("WIKIDATA_URL", "https://www.wikidata.org") if guides else "",
+            internal_sites=sites,
             state_folder=text("STATE_FOLDER"),
             log_level=level,
         )
 
 
 def host_name(value: str) -> str:
-    """The name without a port, in lower case: "NAS.local:8765" gives "nas.local"."""
+    """The name without a scheme and a port, in lower case: "NAS.local:8765" gives "nas.local"."""
+    value = value.strip()
     try:
-        return (urlsplit(f"//{value.strip()}").hostname or "").rstrip(".")
+        return (urlsplit(value if "://" in value else f"//{value}").hostname or "").rstrip(".")
     except ValueError:
         return ""
 

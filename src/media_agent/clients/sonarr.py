@@ -12,6 +12,7 @@ from typing import Any
 import httpx
 import sonarr
 import urllib3
+from pydantic import ValidationError
 
 from ..compact import Redactor
 from ..errors import ServiceError
@@ -59,9 +60,11 @@ class SonarrClient:
                 )
             self._set_key(key)
 
-    async def _call(self, api: str, method: str, *, read: bool = True, timeout: float = 60, **kwargs: Any) -> Any:
-        """Call one library function. Only reads are repeated, at most twice."""
-        attempts = 3 if read else 1
+    async def _call(
+        self, api: str, method: str, *, read: bool = True, once: bool = False, timeout: float = 60, **kwargs: Any
+    ) -> Any:
+        """Call one library function. Only reads are repeated, at most twice, and with `once` they are not either."""
+        attempts = 3 if read and not once else 1
         await self._ensure_key()
         for attempt in range(1, attempts + 1):
             key = self._config.api_key["X-Api-Key"]
@@ -75,8 +78,20 @@ class SonarrClient:
                 if attempt == attempts:
                     raise unavailable(error, write=not read) from error
             else:
+                if 300 <= status < 400:
+                    raise ServiceError(
+                        NAME,
+                        f"sends to another address (code {status}), nothing was done",
+                        "Check SONARR_URL: https instead of http, or the URL Base from the settings of Sonarr is missing",
+                        status=status,
+                    )
                 if status < 400:
-                    return json.loads(body) if body else None
+                    try:
+                        return json.loads(body) if body else None
+                    except ValueError as error:
+                        raise ServiceError(
+                            NAME, "answered with something that is not Sonarr", "Check SONARR_URL", status=status
+                        ) from error
                 if status < 500 or attempt == attempts:
                     raise ServiceError(NAME, explain(status, body), next_step(status), status=status)
             await asyncio.sleep(0.5 * attempt)
@@ -139,7 +154,7 @@ class SonarrClient:
 
     async def releases(self, timeout: float, **target: int) -> list[dict]:
         """Interactive search. It may take many minutes, so it is never repeated."""
-        return await self._call("ReleaseApi", "list_release", read=False, timeout=timeout, **target)
+        return await self._call("ReleaseApi", "list_release", once=True, timeout=timeout, **target)
 
     async def manual_import(self, download_id: str) -> list[dict]:
         return await self._call(
@@ -257,6 +272,10 @@ class SonarrClient:
             status=404,
         )
 
+    def check_setting(self, section: str, body: dict) -> None:
+        """Whether the record can be written at all, so that a preview does not promise what will fail."""
+        lossless(getattr(sonarr, SECTIONS[section][2]), body)
+
     async def update_setting(self, section: str, body: dict) -> dict:
         api, name, model = SECTIONS[section]
         # Indexer paths take a number, the other two take a string.
@@ -290,7 +309,11 @@ SECTIONS = {
 
 def lossless(model: Any, body: dict) -> Any:
     """Build a model and make sure it kept every field: a dropped one would be erased by PUT."""
-    result = model.from_dict(body)
+    try:
+        result = model.from_dict(body)
+    except ValidationError as error:
+        wrong = "; ".join(f"{'.'.join(map(str, e['loc']))}: {e['msg']}" for e in error.errors()[:5])
+        raise ServiceError(NAME, f"does not take such values: {wrong}", "Correct the values, nothing was sent") from error
     lost = missing(body, result.to_dict())
     if lost:
         raise ServiceError(
