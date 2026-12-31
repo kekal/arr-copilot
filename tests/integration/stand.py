@@ -228,7 +228,8 @@ class Agent:
             result = await client.call_tool(name, arguments, progress_callback=progress)
             assert time.monotonic() - started < 40, f"{name} held the connection too long"
         assert result.structured_content is None
-        assert len(result.content) == 1
+        # Pictures may follow the text.
+        assert [part.type for part in result.content] == ["text", *["image"] * (len(result.content) - 1)]
         self.answers.append(result.content[0].text)
         return result
 

@@ -26,7 +26,7 @@ from .config import Config, ConfigError, host_name, is_local
 from .journal import Journal
 from .pages import cut
 from .services import Services
-from .tools import grab, imports, logs, search, settings, sites
+from .tools import grab, imports, logs, order, place, search, settings, sites
 
 log = logging.getLogger(__name__)
 SHUTDOWN_SECONDS = 5
@@ -109,7 +109,7 @@ def build_extension(url: str) -> bytes:
 
 def create_app(services: Services) -> ASGIApp:
     mcp = LoggingServer("media-agent", instructions=instructions.SERVER, log_level=None)
-    for module in (search, grab, imports, settings, logs, sites):
+    for module in (search, grab, imports, order, place, settings, logs, sites):
         module.register(mcp, services)
 
     @mcp.custom_route("/health", methods=["GET"])
@@ -139,9 +139,11 @@ def create_app(services: Services) -> ASGIApp:
         # Long Sonarr searches hold a thread each; the default pool is small on a small machine.
         asyncio.get_running_loop().set_default_executor(ThreadPoolExecutor(32, "service"))
         check = asyncio.create_task(services.check())
+        cut_short = asyncio.create_task(place.look(services, strict=False))
         async with inner(scope_app) as state:
             yield state
         check.cancel()
+        cut_short.cancel()
         await services.close()
 
     app.router.lifespan_context = lifespan

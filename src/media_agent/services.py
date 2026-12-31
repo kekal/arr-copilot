@@ -1,5 +1,6 @@
 """Everything a tool needs, and the common way to run one."""
 
+import base64
 import logging
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
@@ -7,7 +8,7 @@ from pathlib import Path
 from typing import Any
 
 from mcp.server.mcpserver import Context
-from mcp_types import CallToolResult, TextContent
+from mcp_types import CallToolResult, ImageContent, TextContent
 
 from .clients.guides import Guides
 from .clients.jackett import JackettClient
@@ -19,11 +20,15 @@ from .cookies import Cookies
 from .errors import ServiceError
 from .jobs import Job, Jobs
 from .journal import Journal
+from .media import Media
 from .pages import Descriptions
+from .plex import Plex
 from .titles import Names
 from .web import Web
 
 log = logging.getLogger(__name__)
+# JPEG pictures of a result; they follow the text of the answer and are not a part of it.
+IMAGES = "_images"
 
 
 @dataclass
@@ -39,10 +44,16 @@ class Services:
     cookies: Cookies
     jobs: Jobs = field(default_factory=Jobs)
     descriptions: Descriptions = field(init=False)
+    plex: Plex = field(init=False)
+    media: Media = field(init=False)
     names: Names = field(init=False)
+    # Something the person has to know whatever they ask about, see tools/place.py.
+    attention: str | None = None
 
     def __post_init__(self) -> None:
         self.descriptions = Descriptions(self.web.fetch)
+        self.plex = Plex(self.web, self.config.plex_url)
+        self.media = Media(self.config.media_folders)
         folder = self.config.state_folder
         self.names = Names(self.guides, Path(folder) / "titles.json" if folder else None)
 
@@ -95,7 +106,17 @@ class Services:
                 log.exception("%s: check failed", name)
 
     def answer(self, value: Any, is_error: bool = False) -> CallToolResult:
-        return CallToolResult(content=[TextContent(type="text", text=self.redactor.dumps(value))], is_error=is_error)
+        content: list = []
+        # The result of a background job lies one level deeper.
+        for holder in (value, value.get("result")) if isinstance(value, dict) else ():
+            if isinstance(holder, dict) and IMAGES in holder:
+                content += [
+                    ImageContent(type="image", data=base64.b64encode(image).decode(), mime_type="image/jpeg")
+                    for image in holder[IMAGES]
+                ]
+        if content:
+            value = {k: without_images(v) for k, v in without_images(value).items()}
+        return CallToolResult(content=[TextContent(type="text", text=self.redactor.dumps(value)), *content], is_error=is_error)
 
     async def run(
         self,
@@ -124,6 +145,10 @@ class Services:
         if job.error:
             return self.answer({**job.error.payload(), "warnings": job.warnings}, is_error=True)
         return self.answer(job.result)
+
+
+def without_images(value: Any) -> Any:
+    return {k: v for k, v in value.items() if k != IMAGES} if isinstance(value, dict) else value
 
 
 def reporter(ctx: Context) -> Callable[[float, str], Awaitable[None]]:

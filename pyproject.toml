@@ -5,9 +5,11 @@ description = "MCP server for Sonarr, Jackett and qBittorrent"
 requires-python = ">=3.13"
 # sonarr-py is not listed: the Dockerfile installs it from a pinned commit with the fixes from patches/.
 dependencies = [
+    "av==19.1.0",
     "bencode2==0.3.38",
     "httpx==0.29.0",
     "mcp==2.4.1",
+    "pillow==13.0.0",
     "python-dateutil==2.9.0.post0",
     "qbittorrent-api==2026.12.1",
     "selectolax==1.0.2",

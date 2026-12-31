@@ -74,6 +74,11 @@ def height(*texts: str) -> int | None:
     return None
 
 
+def natural(text: str) -> list:
+    """For sorting: "E2" goes before "E10"."""
+    return [int(part) if part.isdigit() else part.casefold() for part in re.split(r"(\d+)", text)]
+
+
 def main_files(files: list[dict]) -> list[dict]:
     """Without samples, openings and other short extras."""
     if not files:

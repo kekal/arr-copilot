@@ -10,7 +10,7 @@ import httpx
 
 from stand import AGENT, RUSSIAN_DARK, TOKEN
 
-CHANGING = {"add_series", "grab_release", "import_files", "remove_from_queue", "update_sonarr_settings", "set_site_cookie", "choose_files", "join_audio"}
+CHANGING = {"add_series", "grab_release", "import_files", "remove_from_queue", "update_sonarr_settings", "set_site_cookie", "choose_files", "join_audio", "place_files"}
 
 
 async def test_access(stand):
@@ -60,13 +60,13 @@ async def test_texts_and_hints_for_the_agent(agent, stand):
         text = (await client.call_tool("guide")).content[0].text
         assert "Do not trust the numbers" in text and "Limits" in text and text.endswith("reread this answer.")
         tools = {t.name: t for t in (await client.list_tools()).tools}
-    assert len(tools) == 18
+    assert len(tools) == 21
     # Clients cut long texts without a warning.
     assert all(len(t.description) <= 2000 for t in tools.values())
     first = {"series_overview", "wanted", "search_start", "pending_imports", "downloads", "sonarr_settings"}
     assert {n for n, t in tools.items() if "call guide first" in t.description} == first
     assert {name for name, tool in tools.items() if not tool.annotations.read_only_hint} == CHANGING
-    assert {n for n, t in tools.items() if t.annotations.destructive_hint} == {"import_files", "update_sonarr_settings"}
+    assert {n for n, t in tools.items() if t.annotations.destructive_hint} == {"import_files", "update_sonarr_settings", "place_files"}
     assert all(
         t.description and t.output_schema is None and t.annotations.idempotent_hint is not None for t in tools.values()
     )
@@ -79,7 +79,7 @@ async def test_the_container_is_locked_down(stand):
     assert info["HostConfig"]["ReadonlyRootfs"] and list(info["HostConfig"]["Tmpfs"]) == ["/tmp"]
     assert info["HostConfig"]["CapDrop"] == ["ALL"] and "no-new-privileges:true" in info["HostConfig"]["SecurityOpt"]
     # The only place that stays is for the cookies of sites and the Russian titles.
-    assert [m["Destination"] for m in info["Mounts"]] == ["/state"]
+    assert [m["Destination"] for m in sorted(info["Mounts"], key=lambda m: m["Destination"]) if m["RW"]] == ["/data", "/state"]
 
 
 async def test_restart_forgets_jobs_but_not_the_client(agent, stand, dark):
@@ -105,7 +105,8 @@ async def test_a_cookie_survives_a_restart(agent, stand, dark):
 
 async def test_nothing_else_is_written(stand):
     listed = await stand.run("media-agent", "find", "/state", "/tmp", "-type", "f")
-    assert set(listed.split()) <= {"/state/cookies.json", "/state/titles.json"}
+    known = {"/state/cookies.json", "/state/titles.json"}
+    assert {name for name in listed.split() if not name.startswith("/state/places/")} <= known
 
 
 async def test_changed_key_of_sonarr_is_picked_up(agent, stand, dark):

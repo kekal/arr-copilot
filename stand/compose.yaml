@@ -54,6 +54,7 @@ services:
     image: media-agent-stand
     container_name: media-agent-stand
     ports: !override ["18765:8765"]
+    volumes: !override ["state:/state", "data:/data"]
     environment: &agent
       MCP_TOKEN: stand-token-0123456789
       ALLOWED_HOSTS: ""
@@ -72,6 +73,8 @@ services:
       SHIKIMORI_URL: http://172.17.0.1:18000
       WIKIDATA_URL: http://172.17.0.1:18000
       GUIDE_PAUSE: 0.2
+      PLEX_URL: http://172.17.0.1:18000
+      MEDIA_FOLDERS: /data
       LOG_LEVEL: DEBUG
 
   # The same server with short timeouts and a category of its own.

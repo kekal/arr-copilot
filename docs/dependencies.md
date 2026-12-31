@@ -11,6 +11,13 @@ Checked on 27 December 2026. What was read is the code of the functions the serv
 | [selectolax](https://github.com/rushter/selectolax) | 1.0.2 | MIT | 2026-12-26 | 34 | Use |
 | [bencode2](https://github.com/trim21/bencode-py) | 0.3.38 | MIT | 2026-12-23 | 3 | Use |
 
+The two libraries for the pictures of `episode_titles` were added on 31 December 2026. Of them only the licence, the known vulnerabilities and the functions in use were checked, their code was not read.
+
+| Library | Version | Licence | Decision |
+| --- | --- | --- | --- |
+| [av](https://github.com/PyAV-Org/PyAV) | 19.1.0 | BSD-3-Clause, FFmpeg inside | Use in a process of its own |
+| [pillow](https://github.com/python-pillow/Pillow) | 13.0.0 | MIT-CMU | Use |
+
 ## Findings
 
 **sonarr-py.** The code is generated from the API description of Sonarr and has no tests against a real service.
@@ -29,6 +36,8 @@ Checked on 27 December 2026. What was read is the code of the functions the serv
 
 **selectolax, bencode2.** Their Python code does not touch the network, processes or the disk. Both have a compiled part that was not read, and both parse foreign data: the size of an answer is limited to 10 MB.
 
+**av, pillow.** Pillow 13.0.0 has the known vulnerability CVE-2026-137940 in `ImageMath`, without a fixed version yet. The server does not call `ImageMath` and opens no pictures of strangers: Pillow only puts together the frames that av has decoded. av parses videos of strangers in compiled code, that is why this happens in a separate process: if it crashes, the command answers with an error and the server goes on.
+
 ## Functions in use and their tests
 
 The functions of Sonarr, Jackett and qBittorrent are checked on the real services of the stand. The full list of reads and writes of Sonarr is kept by [test_6_libraries.py](../tests/integration/test_6_libraries.py), and `test_the_lists_are_complete` does not let a function of `SonarrClient` in without a test; for the other libraries nothing enforces that. The guides to titles are never asked by the tests: the stand answers in their place. Requests to FlareSolverr have no test.
@@ -40,4 +49,5 @@ The functions of Sonarr, Jackett and qBittorrent are checked on the real service
 | httpx | `AsyncClient.get`, `AsyncClient.stream` | `test_jackett`, `test_details_survive_every_bad_page`, `test_web_limits` |
 | mcp | `MCPServer`, Streamable HTTP without sessions | `test_5_server.py` |
 | bencode2 | `bdecode`, `bencode` | `test_torrent`, `test_i_jackett_release` |
-| selectolax | `LexborHTMLParser` | `test_pages`, `test_full_text_and_other_files` |
+| selectolax | `LexborHTMLParser` | `test_pages`, `test_the_page_of_plex`, `test_full_text_and_other_files` |
+| av, pillow | `av.open`, `seek`, `decode`; `Image` | `test_frames_of_videos`, `test_frames_of_a_download` |

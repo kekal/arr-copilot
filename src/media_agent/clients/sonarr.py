@@ -168,6 +168,10 @@ class SonarrClient:
     async def command(self, command_id: int) -> dict:
         return await self._call("CommandApi", "get_command_by_id", id=command_id)
 
+    async def commands(self) -> list[dict]:
+        """What Sonarr is doing now, has done lately and is going to do."""
+        return await self._call("CommandApi", "list_command")
+
     async def wanted(self) -> list[dict]:
         """The page Wanted, Missing: aired and monitored episodes without a file."""
         return await self._pages("MissingApi", "get_wanted_missing", include_series=True, monitored=True)

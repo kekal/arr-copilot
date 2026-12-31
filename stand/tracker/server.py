@@ -147,6 +147,8 @@ class Handler(BaseHTTPRequestHandler):
             self.send(json.dumps(requests), "application/json")
         elif url.path == "/torznab/api":
             self.torznab(query)
+        elif match := re.fullmatch(r"/en-GB/show/dark(?:/season/(\d+))?", url.path):
+            self.plex(match[1])
         elif url.path in ("/api/animes", "/w/api.php"):
             self.guide(url.path, query)
         elif url.path == "/site/search":
@@ -157,6 +159,21 @@ class Handler(BaseHTTPRequestHandler):
             self.topic(TOPICS[int(match[1])])
         else:
             self.send("ok" if url.path == "/" else "not found", status=200 if url.path == "/" else 404)
+
+    def plex(self, season):
+        """The public pages of Plex, where the first season has another order and one episode more, and the third one is broken."""
+        dot, base = "\u2022", "/en-GB/show/dark/season"
+        seasons = {0: ["Inside Dark"], 1: ["Lies", "Secrets", "Never Seen by TheTVDB"], 3: []}
+        if season is None:
+            body = "".join(f'<a href="{base}/{n}">Season {n}</a>' for n in seasons)
+        else:
+            body = "".join(
+                f'<li><a href="{base}/{season}/episode/{n}" aria-label="Dark '
+                + (f"{dot} Specials {dot} {name}" if season == "0" else f"- Season {season} {dot} Episode {n} - {name}")
+                + '"></a></li>'
+                for n, name in enumerate(seasons.get(int(season), []), 1)
+            )
+        self.send(f"<html><body>{body}</body></html>".encode(), "text/html; charset=utf-8")
 
     def guide(self, path, query):
         """The guides to titles: Shikimori knows Cowboy Bebop, Wikidata knows Dark."""

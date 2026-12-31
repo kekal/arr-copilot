@@ -148,9 +148,10 @@ def register(mcp: MCPServer, services: Services) -> None:
         ] = None,
         offset: Annotated[int, Field(ge=0, description="For the list of the library: the series to start from")] = 0,
     ) -> CallToolResult:
-        return await services.run(
-            ctx, "series_overview", lambda job: overview(services, query, series_id, season, offset)
-        )
+        async def work(_: Job) -> dict:
+            return {"attention": services.attention, **await overview(services, query, series_id, season, offset)}
+
+        return await services.run(ctx, "series_overview", work)
 
     @tool("wanted", READ)
     async def wanted(ctx: Context) -> CallToolResult:

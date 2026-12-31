@@ -380,6 +380,7 @@ async def run_import(
     doubts_settled: bool,
 ) -> dict:
     """Everything is decided before the first file is sent. What is not clear is refused with the names of the files."""
+    not_while_placing(services)
     sonarr = services.sonarr
     download_id = download_id.upper()
     offered = {i["path"]: i for i in await sonarr.manual_import(download_id)}
@@ -606,7 +607,16 @@ async def send_import(services: Services, files: list[dict]) -> str:
     return command["queued"]
 
 
+def not_while_placing(services: Services) -> None:
+    if other := services.jobs.running("place_files"):
+        raise ServiceError(
+            "Server", "place_files is renaming files of the library now, nothing was done", "Repeat after its end, see job_status",
+            job_id=other.id,
+        )  # fmt: skip
+
+
 async def join(services: Services, job: Job, series_id: int) -> dict:
+    not_while_placing(services)
     async with _joining:
         return await join_series(services, job, series_id)
 

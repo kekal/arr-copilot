@@ -10,7 +10,11 @@ services:
     read_only: true
     tmpfs: [/tmp]
     # The cookies of sites, see set_site_cookie, and the Russian titles that were found.
-    volumes: ["state:/state"]
+    # For episode_titles and place_files. The paths inside are those of Sonarr and qBittorrent.
+    volumes:
+      - state:/state
+      - ${TV_FOLDER:-no-tv}:/tv
+      - ${DOWNLOADS_FOLDER:-no-downloads}:/downloads:ro
     cap_drop: [ALL]
     security_opt: ["no-new-privileges:true"]
     ports:
@@ -34,6 +38,10 @@ services:
       TITLE_GUIDES: ${TITLE_GUIDES:-on}
       LOG_LEVEL: ${LOG_LEVEL:-INFO}
       STATE_FOLDER: /state
+      MEDIA_FOLDERS: /tv,/downloads
 
 volumes:
+  # Empty ones stand in for the folders that are not set.
+  no-tv:
+  no-downloads:
   state:

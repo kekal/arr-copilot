@@ -79,6 +79,12 @@ class Job:
                 return f"{done - c.get('failed', 0)} of {plural(total, 'tracker')} answered{failed}, found {c.get('found', 0)}"
             case "reading_details":
                 return f"Read {c.get('read', 0)} of {plural(c.get('total', 0), 'release')}"
+            case "reading_order":
+                return f"Read {c.get('read', 0)} of {plural(c.get('total', 0), 'season')} on Plex"
+            case "reading_frames":
+                return f"Frames of {c.get('read', 0)} of {plural(c.get('total', 0), 'file')} are ready"
+            case "placing":
+                return f"{c.get('read', 0)} of {plural(c.get('total', 0), 'file')} placed"
             case "regrab_search":
                 return f"The result is out of date, searching again, elapsed: {passed}"
             case "importing":
@@ -170,6 +176,9 @@ class Jobs:
             if report and job.finished is None:
                 await report(job.elapsed, job.message())
 
+    def running(self, *kinds: str) -> Job | None:
+        return next((j for j in self._jobs.values() if j.finished is None and j.kind in kinds), None)
+
     def discard(self, job: Job) -> None:
         self._jobs.pop(job.id, None)
 
@@ -181,7 +190,7 @@ class Jobs:
                 "Server",
                 "The job is not found: it ended long ago or the server was restarted",
                 "A search: start it again. Any other command may have been carried out: first look at downloads, "
-                "pending_imports or series_overview",
+                "pending_imports or series_overview. For place_files repeat the call: it tells if a work was cut short",
             )
         return job
 

@@ -38,6 +38,9 @@ class Config:
     shikimori_url: str = ""
     wikidata_url: str = ""
     guide_pause: float = 5
+    plex_url: str = "https://watch.plex.tv"
+    # Folders of videos under the same paths as in Sonarr; empty = no pictures of frames.
+    media_folders: tuple[str, ...] = ()
     # Sites in the local network whose pages and files may be opened, scheme, name and port. Usually there are none.
     internal_sites: tuple[str, ...] = ()
     # A folder that survives a restart, for the cookies of sites and the Russian titles; empty = only in memory.
@@ -102,6 +105,8 @@ class Config:
             shikimori_url=text("SHIKIMORI_URL", "https://shikimori.io") if guides else "",
             wikidata_url=text("WIKIDATA_URL", "https://www.wikidata.org") if guides else "",
             internal_sites=sites,
+            plex_url=text("PLEX_URL", "https://watch.plex.tv"),
+            media_folders=tuple(filter(None, (folder.strip() for folder in text("MEDIA_FOLDERS").split(",")))),
             state_folder=text("STATE_FOLDER"),
             log_level=level,
         )

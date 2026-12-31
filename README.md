@@ -103,6 +103,17 @@ Plex does not play a sound track that lies beside the video. [sonarr/join-audio.
 
 For episodes that are already in the library ask the agent: "join the sound of this series". Or run it by hand: `docker exec -u abc SONARR_CONTAINER /config/join-audio.sh "/tv/Series/Season 1"`. The results are in `/config/logs/join-audio.txt`.
 
+## Files of the videos
+
+The agent can look at frames of the videos to find out by the title on the screen which episode is inside. It can also rename episodes after another order, such as that of Plex, and copy from the downloads the ones that Sonarr does not know. It shows the plan first, and the work can be undone. For all this the server needs the folders that Sonarr sees as `/tv` and `/downloads`. Set them in `.env`, or in the variables of the stack:
+
+| Variable | Value |
+| --- | --- |
+| `TV_FOLDER` | Folder of the series on the server, for example `/volume1/video/TV` |
+| `DOWNLOADS_FOLDER` | Folder of the downloads, for example `/volume1/public/downloads` |
+
+The downloads are only read. In the folder of the series the server renames files as the user `10001`, so this user must be allowed to write there. Copies belong to it too and get the rights of the other files. Without the two folders everything else works. Then ask the agent: "check by the titles on the screen whether the episodes of season 3 are in their places".
+
 ## Development
 
 `sh stand/run.sh` runs the tests on real services in Docker. See also [docs/services.md](docs/services.md) and [docs/dependencies.md](docs/dependencies.md).

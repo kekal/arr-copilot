@@ -161,6 +161,13 @@ below, and under it the table of the series from the answer of import_files: "Im
 Removed from the queue: 3. Waiting for a decision: 1". Count the removed and the waiting ones as releases, not as \
 files; a release whose record import_files has removed counts as removed.
 
+Which episode is inside a file. When the names cannot be trusted or the numbers of a release and of Sonarr disagree, \
+there are three witnesses: the list of episodes on the page of the release and the names of its files, the title on the \
+screen (episode_titles), and the order of Plex (plex_order). Sonarr numbers by TheTVDB, Plex may number otherwise, so \
+always say whose number you mean. An episode that TheTVDB does not have cannot be imported by Sonarr: tell the person, \
+and if they want, place_files copies it to the library under the number of Plex. The same command renames episodes of the \
+library after the order of Plex, always with a plan and the agreement of the person first.
+
 Settings. Change them only if the person asks or has agreed to your suggestion. Suggest a change when it saves \
 repeated manual work. A tracker that is needed exists only in Jackett: suggest connecting it to Sonarr. A new indexer \
 takes part in RSS and automatic search, that is the usual setting: do not ask about it separately. The person chooses \
@@ -328,6 +335,37 @@ TOOLS = {
         "neither the downloads nor videos without such tracks. Nothing is converted, the names stay, the new track plays by "
         "default. New imports are joined by themselves, so this is for older ones. About a quarter of a minute per "
         "episode: wait through job_status."
+    ),
+    "plex_order": (
+        "Reads the order of episodes from the public page of a show on watch.plex.tv: seasons, numbers and titles as Plex has "
+        "them. Sonarr numbers by TheTVDB, and Plex may have other seasons, another order and episodes that TheTVDB does not "
+        "know. Call it when the person speaks about the order of Plex, or when a release is numbered differently from Sonarr. "
+        "The address of the show comes from the person or from a search on the web; compare the title and the year. With "
+        "series_id the episodes of Sonarr with the same title stand beside; the rest is for you to match. Changes nothing. "
+        "There is only one order on the page. A page for every season: wait through job_status."
+    ),
+    "episode_titles": (
+        "Shows frames of videos as pictures, a row for each file and a column for each moment, so that you can read the title of "
+        "the episode on the screen. What is on every line is told in the text of the answer, nothing is written on the frames. Call it when the names of the files do not tell which episode is inside or cannot be "
+        "trusted, or to check them. Files: a season of the library, a download, or single paths.\n"
+        "First find the moment of the title: sample=2 with the usual 0 to 120 seconds. In one season it is mostly at the same "
+        "place. The person may know the moment too: then begin with it. Then the whole season with three to six columns "
+        "around it, for example start=36, end=48. Then the rows without a title once more, in paths, with a wider range "
+        "or a smaller step.\n"
+        "Read only what is seen on a frame. A title that cannot be read, a file without one and two episodes in one file are "
+        "reported to the person. Compare the titles with series_overview or plex_order. Every picture is expensive: ask for no "
+        "more files and moments than needed. Changes nothing. Pictures come after the text of the answer."
+    ),
+    "place_files": (
+        "Gives files the numbers of another order, usually that of Plex: renames episodes in the library, and copies from the "
+        "downloads those that TheTVDB does not have, so Sonarr cannot import them. Separate sound and subtitles go along. Call "
+        "it only when the person has asked for this. First find out what is inside every file: plex_order, episode_titles, the "
+        "names and the page of the release. A file you are not sure about is not named here but shown to the person.\n"
+        "First call it with apply=false and show the plan as a table: the old name, the new name. After the person agrees, repeat "
+        "the same items with apply=true and the revision. If one name is not free, nothing is done at all. Files that change "
+        "numbers with each other go in one command. A file of the downloads needs the hash of its torrent when there is one. The answer has "
+        "work_id: undo puts back everything or, when something is in the way, nothing, and says what; only copies that were "
+        "changed since then stay. An unknown undo lists the works. Sonarr is not told about this and goes on with its own numbers."
     ),
     "remove_from_queue": (
         "Removes a record from the queue of Sonarr. The torrent and the files stay. Only when the person has asked to import or "

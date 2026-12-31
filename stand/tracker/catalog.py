@@ -115,6 +115,11 @@ TOPICS = [
         312, "Joined [E10 of 10] [RUS(ext), JAP+Sub] [WEB-DL 1080p]", "Joined",
         [(path.name, path.stat().st_size) for path in sorted(MEDIA.values())], "joined", where="jackett",
     ),
+    # An episode that TheTVDB does not have.
+    Topic(
+        313, "Orphan [E8 of 8] [RUS(ext)] [WEB-DL 1080p]", "Orphan",
+        [("Orphan - 08.mkv", 90_000), ("Sound/Orphan - 08.mka", 7000)], "orphan", where="jackett",
+    ),
     # Only a part of these is downloaded at first. Whole pieces: a missing file must not spoil its neighbour.
     Topic(
         311, "Portion [E6-8 of 10] [RUS(ext), JAP+Sub] [WEB-DL 1080p]", "Portion",

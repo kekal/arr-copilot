@@ -36,6 +36,7 @@ READS = {
     "indexer_schema": {},
     "notifications": {},
     "tags": {},
+    "commands": {},
     "settings": {"section": "indexers"},
 }
 WRITES = {
