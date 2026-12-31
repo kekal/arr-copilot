@@ -287,7 +287,8 @@ TOOLS = {
         "The server chooses the way: through Sonarr, or through qBittorrent with the right category. If the same release "
         "was found both by Sonarr and by Jackett, take the one from Sonarr: it will remember the episodes. Never call it "
         "without the choice of the person. What was downloaded is not in the library yet: when the download ends, check "
-        "pending_imports."
+        "pending_imports. If the person wants a release apart from the library, pass with_category=false: Sonarr will not "
+        "touch it, and there is nothing to import."
     ),
     "choose_files": (
         "Switches files of a torrent in qBittorrent on or off, for example to download episode 7 later. Call it only when the "

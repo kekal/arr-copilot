@@ -70,13 +70,22 @@ def register(mcp: MCPServer, services: Services) -> None:
                 "the video files from release_details. Their separate tracks are added by themselves",
             ),
         ] = None,
+        with_category: Annotated[
+            bool,
+            Field(
+                description="Leave true, as usual. False only when the person wants the release apart from the library: it goes "
+                "to qBittorrent without a category, and Sonarr neither sees nor imports it"
+            ),
+        ] = True,
     ) -> CallToolResult:
         return await services.run(
             ctx,
             "grab_release",
-            lambda job: grab(services, job_id, release_id, episode_ids or [], quality, languages, only_files or []),
+            lambda job: grab(
+                services, job_id, release_id, episode_ids or [], quality, languages, only_files or [], with_category
+            ),
             key=(job_id, release_id),
-            arguments=(episode_ids, quality, languages, only_files),
+            arguments=(episode_ids, quality, languages, only_files, with_category),
         )
 
     @tool("choose_files", ToolAnnotations(read_only_hint=False, destructive_hint=False, idempotent_hint=True))
@@ -142,13 +151,15 @@ async def grab(
     quality: str | None,
     languages: list[str] | None,
     only_files: list[str],
+    with_category: bool,
 ) -> dict:
     found = get_search(services, job_id)
     release = found.pick(release_id)
     if only_files:
         await check_files(services, release, only_files)
-    if release.source == "jackett":
-        return await grab_jackett(services, release, only_files)
+    # Sonarr itself always sets its category, so without one its releases go straight to qBittorrent too.
+    if release.source == "jackett" or not with_category:
+        return await grab_directly(services, release, only_files, with_category)
     if not episode_ids:
         raise ServiceError("Server", "a release from Sonarr needs episode_ids", "Pass all real episodes of the release")
     episodes = await check_episodes(services, found.series_id, episode_ids)
@@ -250,9 +261,10 @@ async def leave_only(services: Services, release: Release, only_files: list[str]
         names = [f.name for f in await services.qbittorrent.all_files(release.hash)]
         await services.qbittorrent.switch_files(release.hash, all_but(names, only_files), False)
     except ServiceError as error:
+        where = f"its hash is {release.hash}" if release.hash else "the hash is in downloads"
         return answer | {
             "problem": f"The files were not chosen, the whole release is being downloaded: {error.reason}",
-            "hint": "Tell the person and switch off the rest with choose_files, the hash is in downloads",
+            "hint": f"Tell the person and switch off the rest with choose_files, {where}",
         }
     return answer | {"hash": release.hash, **await files_fact(services, release.hash)}
 
@@ -260,7 +272,8 @@ async def leave_only(services: Services, release: Release, only_files: list[str]
 async def change_files(services: Services, torrent_hash: str, switch_on: list[str], switch_off: list[str]) -> dict:
     if not switch_on and not switch_off:
         raise ServiceError("Server", "no files are named", "Pass switch_on or switch_off")
-    if await services.qbittorrent.find(torrent_hash) is None:
+    known = await services.qbittorrent.find(torrent_hash)
+    if known is None:
         raise ServiceError("qBittorrent", "has no such torrent", "Take the hash from downloads without parameters")
     files = await services.qbittorrent.all_files(torrent_hash)
     if not files:
@@ -291,10 +304,13 @@ async def change_files(services: Services, torrent_hash: str, switch_on: list[st
     return {
         **await one_download(services, torrent_hash),
         "hint": (
-            "The files are being downloaded, the progress is in downloads. Import them with pending_imports and this hash as "
-            "download_id: a release that was already imported does not come back to the list"
-            if more
-            else None
+            None
+            if not more
+            else "The files are being downloaded, the progress is in downloads. Import them with pending_imports and this hash "
+            "as download_id: a release that was already imported does not come back to the list"
+            if known.get("category")
+            else "The files are being downloaded, the progress is in downloads with hash. The torrent has no category, so there "
+            "is nothing to import"
         ),
     }
 
@@ -365,8 +381,9 @@ async def sonarr_category(services: Services) -> str:
     )
 
 
-async def grab_jackett(services: Services, release: Release, only_files: list[str]) -> dict:
-    category = await sonarr_category(services)
+async def grab_directly(services: Services, release: Release, only_files: list[str], with_category: bool) -> dict:
+    """Straight to qBittorrent, past Sonarr."""
+    category = await sonarr_category(services) if with_category else ""
     torrent = await load_torrent(services, release)
     if torrent is not None:
         # The file itself is sent, so qBittorrent needs no access to Jackett.
@@ -387,8 +404,10 @@ async def grab_jackett(services: Services, release: Release, only_files: list[st
     if added.get("category") != category:
         raise ServiceError(
             "qBittorrent",
-            f"added the torrent without the category '{category}', Sonarr will not see it",
-            "Set the category in qBittorrent",
+            f"added the torrent without the category '{category}', Sonarr will not see it"
+            if category
+            else f"added the torrent with the category '{added.get('category')}'",
+            "Set the category in qBittorrent" if category else "Remove the category in qBittorrent",
             hash=torrent_hash,
         )
     release.hash = torrent_hash
@@ -397,13 +416,21 @@ async def grab_jackett(services: Services, release: Release, only_files: list[st
         **download_fact(added),
         "category": category,
         "hint": "The progress is in downloads. The torrent went straight to qBittorrent, so episode_ids, quality and languages "
-        "are not kept: name them at the import through pending_imports and import_files",
+        "are not kept: name them at the import through pending_imports and import_files"
+        if category
+        else "The torrent has no category: Sonarr will not import it, and downloads shows it only with hash. Remember the hash",
     }
     return await leave_only(services, release, only_files, answer)
 
 
 def already_there(torrent: dict, category: str) -> dict:
-    note = "" if torrent.get("category") == category else f". Its category is not '{category}', Sonarr does not see it"
+    note = ""
+    if torrent.get("category") != category:
+        note = (
+            f". Its category is not '{category}', Sonarr does not see it"
+            if category
+            else f". It has the category '{torrent['category']}': if that is the one of Sonarr, Sonarr may import it"
+        )
     return {
         "status": "already_exists",
         **download_fact(torrent),

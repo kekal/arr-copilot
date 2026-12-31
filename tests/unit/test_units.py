@@ -1071,3 +1071,33 @@ async def test_comments_stop_when_qbittorrent_is_down():
     services = SimpleNamespace(qbittorrent=Fake())
     assert await comment_pages(services, ["gone", "a", "down", "b"]) == {"a": "http://t/1"}
     assert asked == ["gone", "a", "down"]
+
+
+async def test_a_release_kept_apart_is_not_offered_for_the_import():
+    from media_agent.clients.qbittorrent import File
+    from media_agent.tools.grab import change_files, leave_only
+
+    files = [File("a/1.mkv", 5, True, 1.0), File("a/2.mkv", 5, False, 0.0)]
+    torrent = {"name": "a", "hash": "h", "progress": 0.5, "category": ""}
+
+    async def nothing(*_):
+        return None
+
+    async def refuse(*_):
+        raise ServiceError("qBittorrent", "is busy", "")
+
+    async def find(_):
+        return torrent
+
+    async def all_files(_):
+        return files
+
+    client = SimpleNamespace(find=find, all_files=all_files, switch_files=nothing)
+    services = SimpleNamespace(qbittorrent=client)
+    assert "nothing to import" in (await change_files(services, "h", ["a/2.mkv"], []))["hint"]
+    torrent["category"] = "tv-sonarr"
+    assert "pending_imports" in (await change_files(services, "h", ["a/2.mkv"], []))["hint"]
+    # The files could not be chosen: the hash is named, because downloads does not list a torrent without a category.
+    client.switch_files = refuse
+    failed = await leave_only(services, SimpleNamespace(hash="h"), ["a/1.mkv"], {})
+    assert "problem" in failed and "its hash is h" in failed["hint"]

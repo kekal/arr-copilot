@@ -73,6 +73,23 @@ async def test_magnet(agent, stand, dark):
     assert "does not move: " in next(d["columns"]["State"] for d in pending["table"] if d["download_id"] == grabbed["hash"].upper())
 
 
+async def test_without_a_category_sonarr_does_not_see_the_release(agent, stand, dark):
+    """Found by Sonarr, but wanted apart from the library: no episodes are needed and nothing gets into the queue."""
+    job_id, _, found = await agent.search(dark)
+    release = {"job_id": job_id, "release_id": topic(found, "Dark Matter")["release_id"]}
+    grabbed = await agent.call("grab_release", **release, with_category=False)
+    assert grabbed["status"] == "added" and "category" not in grabbed and "no category" in grabbed["hint"]
+    assert (await stand.torrents())[grabbed["hash"]]["category"] == ""
+    assert (await agent.call("downloads", hash=grabbed["hash"]))["files"]
+    listed = await agent.call("downloads", active_only=False)
+    assert grabbed["hash"] not in [d["hash"] for d in listed["downloads"]]
+    await stand.refresh_queue()
+    assert grabbed["hash"].upper() not in str(await agent.call("pending_imports"))
+    # A repeat changes nothing and says how things are.
+    again = await agent.call("grab_release", **release, with_category=False)
+    assert again["status"] == "already_exists" and "category" not in again["hint"]
+
+
 async def test_category_from_the_settings_of_the_server(impatient, stand, dark):
     job_id, _, found = await impatient.search(dark, source="jackett", queries=[RUSSIAN_DARK])
     release_id = topic(found, "soundtrack")["release_id"]
