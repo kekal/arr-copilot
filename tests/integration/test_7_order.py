@@ -85,6 +85,17 @@ async def test_from_the_downloads_to_the_order_of_plex(agent, stand, dark):
     done = await agent.finish_or(await agent.call("copy_episodes", **asked, apply=True, revision=shown["revision"]))
     assert done["status"] == "done" and new.read_bytes() == Path(video).read_bytes() and new.with_suffix(".mka").exists()
     assert (await agent.call("copy_episodes", **asked))["status"] == "no_changes"
+    # A file in the way is replaced after one agreement to the whole table. The name from downloads is enough.
+    new.write_bytes(b"worse")
+    named = (await agent.call("downloads", hash=torrent))["files"]
+    asked["items"][0]["path"] = next(f["name"] for f in named if f["name"].endswith("08.mkv"))
+    assert "allow_replace=true" in (await agent.fail("copy_episodes", **asked))["next_step"]
+    shown = await agent.call("copy_episodes", **asked, allow_replace=True)
+    [row] = shown["replacements"]
+    assert row["Deleted"] == f"{new.relative_to(home)}, 5 B" and new.read_bytes() == b"worse"
+    await agent.finish_or(await agent.call("copy_episodes", **asked, allow_replace=True, apply=True, revision=shown["revision"]))
+    assert new.read_bytes() == Path(video).read_bytes() and new.with_suffix(".mka").exists()
+    asked["items"][0]["path"] = video
 
     # Sound that is not joined stops the last step until the person agrees.
     order = {"series_id": dark, "items": [{"path": str(new), "season": 7, "episode": 9}]}

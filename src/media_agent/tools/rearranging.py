@@ -233,6 +233,9 @@ async def take_back(services: Services, job: Job, series_id: int) -> dict:
     home = Path(work["home"])
     await asyncio.to_thread(visible, services, home)
     await gate.alone(services, home)
+    # As it is at this moment, also for the list of what came later.
+    work = await asyncio.to_thread(orders.settled, work)
+    record |= {"work": work}
     job.update("rearranging")
     try:
         left = await asyncio.to_thread(orders.restore, services.orders, record)

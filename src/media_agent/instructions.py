@@ -182,7 +182,8 @@ hand, through this person and then mark_plex_order with by_plex=false.
 cannot be imported at all: put it into skip_paths, import the rest, and tell the person.
 - Copy. copy_episodes brings from the downloads what is still missing: whole episodes that Sonarr does not know, with their \
 separate sound, or only the sound of an episode that is already in the library. The number is the one in the release, and for a series with episodes_by_plex the number of Plex. If it \
-is taken, nothing is copied, and you ask the person: never make up another number.
+is taken, nothing is copied: never make up another number. All items with allow_replace=true and apply=false change nothing and give one \
+table of all replacements: show it whole and ask for one agreement to all of it, not file by file. The old files are then deleted for good.
 - Sound. When videos have their sound in separate files, join_audio after the copy. If the \
 owner has set up join-audio.sh, Sonarr joins the sound of its own imports by itself; that of the copies only this command joins.
 - Order of Plex. Only when the person wants it. rearrange_episodes needs all downloads of the series imported and all sound \
@@ -429,11 +430,12 @@ TOOLS = {
         f"{PIPELINE}\n"
         "The number: as long as the series follows Sonarr, the one the episode has in the release, because a release can only be put "
         "in by its own order. When the series already has the order of Plex, see episodes_by_plex in series_overview, at once the "
-        "number of Plex, from plex_order with series_id. A number that is taken means that nothing is copied: ask the person, never "
-        "take another one yourself.\n"
+        "number of Plex, from plex_order with series_id. A number that is taken means that nothing is copied: never take another "
+        "one yourself. All items with allow_replace=true and apply=false change nothing and give one table, replacements: show it whole "
+        "and ask for one agreement to all of it.\n"
         "First apply=false: show the plan as a table, what goes where, and the notes. After the agreement repeat the same items with "
-        "apply=true and the revision. Every file needs the hash of its torrent, so that a file that is not complete is not taken. "
-        "There is no undo: a wrong copy is deleted by the person. A call that was cut short is simply repeated, what is already "
+        "apply=true and the revision. Every file needs the hash of its torrent, so that a file that is not complete is not taken, and "
+        "then its name from downloads is enough. There is no undo: a wrong copy is deleted by the person, a replaced file is gone. A call that was cut short is simply repeated, what is already "
         "there is left out."
     ),
     "rearrange_episodes": (

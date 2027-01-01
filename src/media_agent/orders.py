@@ -12,7 +12,7 @@ from typing import Any, NamedTuple
 
 from .errors import ServiceError
 from .files import rename
-from .library import Neighbours, companions, make_folder, new_folders, settle
+from .library import Neighbours, companions, make_folder, new_folders, numbers, settle
 from .selection import kind
 from .torrent import VIDEO
 
@@ -94,7 +94,7 @@ def begin(record: dict, home: Path, moves: list[dict[str, Any]], token: str) -> 
     """The record of a new rearrangement. The finished one before it stays inside until this one has ended too."""
     for number, move in enumerate(moves):
         move["over"] = str(Path(move["to"]).parent / f".media-agent-{token}-{number}")
-    earlier = record["work"]
+    earlier = record["work"] and settled(record["work"])
     return record | {
         "work": {
             "state": "started", "time": time.time(), "home": str(home), "moves": moves, "before": record["by_plex"],
@@ -144,6 +144,60 @@ def finished(record: dict) -> dict:
             "before": earlier["before"],
         }
     return record | {"by_plex": True, "work": work | {"state": "done", "earlier": None}}
+
+
+def replaced(record: dict, pairs: list[tuple[str, str, str]]) -> dict:
+    """The record for copy_episodes, which puts other files in the place of some: the undo gives the new ones the old numbers.
+
+    Every pair is the old file, the new one, and where the new one is now. After a stop the same pairs come again.
+    """
+    work = settled(record["work"])
+    moves, files, known = list(work["moves"]), {*work["files"]}, set()
+    lost = list(work.get("lost", []))
+    for old, new, now_at in pairs:
+        video = Path(new)
+        own, now = numbers(Path(old).stem), numbers(video.stem)
+        # Other episodes inside than before: nobody knows their old numbers, the file counts as one that came later.
+        heir = bool(own and now and own[:3] == now[:3]) and new not in known
+        move = next((m for m in moves if m["to"] == old), None)
+        if move is None and new not in known and (now_at != new or heir):
+            move = next((m for m in moves if m["to"] == new), None)
+        if move:
+            moves = [m for m in moves if m["video"] != move["video"]]
+            files.discard(move["from"])
+            before = numbers(Path(move["from"]).stem)
+            if not (heir and before):
+                # Nobody takes its old number over, but the file itself may still stay, see settled.
+                lost.append(move)
+            else:
+                name = video.stem[: now.start] + Path(move["from"]).stem[before.start : before.end] + video.stem[now.end :] + video.suffix
+                origin, state = str(Path(move["from"]).parent / name), Path(now_at).stat()
+                was = {key: move[key] for key in ("from", "to", "video", "size", "time", "id")}
+                moves.append(
+                    move | {"was": was, "from": origin, "to": new, "video": origin, "size": state.st_size, "time": state.st_mtime_ns, "id": state.st_ino}
+                )
+                files.add(origin)
+                known.add(new)
+        elif old in files or new in files:
+            # The old name stays known too: the replacement may never be finished.
+            if heir:
+                files.add(new)
+                known.add(new)
+    return record | {"work": work | {"moves": moves, "files": sorted(files), "lost": lost}}
+
+
+def settled(work: dict) -> dict:
+    """A replacement that was cut short and never finished: an old file that is still there keeps its way back, also beside the new one."""
+    moves = []
+    for move in work["moves"]:
+        if (was := move.get("was")) and same(Path(was["to"]), was):
+            move = {key: value for key, value in move.items() if key != "was"}
+            if same(Path(move["to"]), move):
+                moves.append(move)
+            move = move | was | {"over": f"{move['over']}-old"}
+        moves.append(move)
+    stayed = [move for move in work.get("lost", []) if same(Path(move["to"]), move)]
+    return work | {"moves": [*moves, *stayed], "lost": [move for move in work.get("lost", []) if move not in stayed]}
 
 
 def same(path: Path, move: dict[str, Any]) -> bool:
@@ -243,7 +297,7 @@ def with_later_tracks(work: dict) -> dict:
 
 def undo_whole(orders: Orders, record: dict) -> dict[str, list[str]]:
     """A finished rearrangement goes back as a whole or not at all: that is checked before the first change."""
-    work = with_later_tracks(record["work"])
+    work = with_later_tracks(settled(record["work"]))
     moves = work["moves"]
     places, changed, gone = find(work)
     leaving = {*places.values()}

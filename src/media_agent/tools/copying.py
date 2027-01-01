@@ -1,4 +1,7 @@
-"""copy_episodes: brings to the library what Sonarr could not import, videos and separate sound. Nothing is ever written over."""
+"""copy_episodes: brings to the library what Sonarr could not import, videos and separate sound.
+
+A file of the library is replaced only when the person has agreed, and goes only after the new one is there as a whole.
+"""
 
 import asyncio
 import logging
@@ -12,8 +15,9 @@ from mcp.server.mcpserver import Context, MCPServer
 from mcp_types import CallToolResult, ToolAnnotations
 from pydantic import BaseModel, Field
 
-from .. import gate, instructions
+from .. import gate, instructions, orders
 from ..clients.qbittorrent import File
+from ..compact import human_size
 from ..errors import ServiceError
 from ..files import rename
 from ..jobs import Job
@@ -46,7 +50,7 @@ HIDDEN = ".media-agent-copy-"
 
 
 class Copy(BaseModel):
-    path: str = Field(description="Path of the video in the downloads, unchanged")
+    path: str = Field(description="The video: its name from files of downloads with hash, or the whole path from episode_titles, unchanged")
     season: int = Field(ge=0, description="The season it gets, 0 for specials")
     episode: int = Field(
         ge=0, description="The number it gets: that of the release, or that of Plex when the series already has the order of Plex"
@@ -57,7 +61,7 @@ class Copy(BaseModel):
     hash: str | None = Field(None, description="The hash of its torrent from downloads")
     tracks: list[str] | None = Field(
         None,
-        description="Paths of the separate sound and subtitles to copy. Leave out: all that belong to the video. Empty list: none. "
+        description="Names or paths of the separate sound and subtitles to copy. Leave out: all that belong to the video. Empty list: none. "
         "Name them when two studios have files with one name",
     )
     only_tracks: bool = Field(
@@ -69,7 +73,7 @@ def register(mcp: MCPServer, services: Services) -> None:
     @mcp.tool(
         "copy_episodes",
         description=instructions.TOOLS["copy_episodes"],
-        annotations=ToolAnnotations(read_only_hint=False, destructive_hint=False, idempotent_hint=False),
+        annotations=ToolAnnotations(read_only_hint=False, destructive_hint=True, idempotent_hint=False),
         structured_output=False,
     )
     async def copy_episodes(
@@ -78,6 +82,13 @@ def register(mcp: MCPServer, services: Services) -> None:
         items: Annotated[list[Copy], Field(min_length=1, description="Videos of the downloads and the numbers they get")],
         apply: Annotated[bool, Field(description="false: only show the plan")] = False,
         revision: Annotated[str | None, Field(description="From the answer with apply=false")] = None,
+        allow_replace: Annotated[
+            bool,
+            Field(
+                description="Delete the videos that hold these numbers now. With apply=false it only shows the table of all "
+                "replacements; with apply=true only after the person has agreed to this table"
+            ),
+        ] = False,
         nothing_to_import: Annotated[
             bool,
             Field(description="Only after a refusal because the release waits for an import, when Sonarr can import nothing more of it"),
@@ -86,54 +97,74 @@ def register(mcp: MCPServer, services: Services) -> None:
         return await services.run(
             ctx,
             "copy_episodes",
-            lambda job: copy(services, job, series_id, items, apply, revision, nothing_to_import),
+            lambda job: copy(services, job, series_id, items, apply, revision, nothing_to_import, allow_replace),
             series_id,
-            ([i.model_dump() for i in items], apply, revision, nothing_to_import),
+            ([i.model_dump() for i in items], apply, revision, nothing_to_import, allow_replace),
         )
 
 
 async def copy(
-    services: Services, job: Job, series_id: int, items: list[Copy], apply: bool, revision: str | None, nothing_to_import: bool
-) -> dict:
+    services: Services, job: Job, series_id: int, items: list[Copy], apply: bool, revision: str | None, nothing_to_import: bool,
+    allow_replace: bool = False,
+) -> dict:  # fmt: skip
     series = await services.sonarr.series_by_id(series_id)
-    by_plex = (await gate.enter(services, series))["by_plex"]
+    record = await gate.enter(services, series)
+    by_plex = record["by_plex"]
     home = Path(series["path"])
+    torrents = await torrents_of(services, items)
+    items = [whole_paths(item, torrents) for item in items]
     if inside := next((i for i in items if PurePosixPath(i.path).is_relative_to(series["path"])), None):
         raise ServiceError(
             "Server", f"is already a file of the library: {PurePosixPath(inside.path).name}",
             "Only files of the downloads are copied. Another number in the library is given by rearrange_episodes",
         )  # fmt: skip
-    torrents = await torrents_of(services, items)
     if not by_plex and not nothing_to_import:
         await import_first(services, items)
-    moves, notes = await asyncio.to_thread(plan, services, home, series["title"], items, torrents, by_plex)
-    actual = checksum([[m["from"], m["to"], m["size"], m["time"]] for m in moves])
+    moves, notes, going = await asyncio.to_thread(plan, services, home, series["title"], items, torrents, by_plex, allow_replace)
+    table = [row["columns"] for row in going]
+    old = [file for row in going for file in row["files"]]
+    actual = checksum([[[m["from"], m["to"], m["size"], m["time"]] for m in moves], [[f["path"], f["size"], f["time"]] for f in old]])
     shown = [{"from": m["from"], "to": m["to"]} for m in moves]
-    if not moves:
+    if not moves and not old:
         return {"status": "no_changes", "notes": notes, "hint": "The library already has all of these files"}
     if not apply:
         return {
             "status": "preview",
             "numbers": "of Plex" if by_plex else "of the release",
+            "replacements": table,
             "plan": shown,
             "notes": notes,
             "revision": actual,
-            "hint": "Nothing was changed. Show the person the plan as a table, what goes where, and notes if there are any. After the "
-            "agreement repeat the same items with apply=true and this revision",
+            "hint": "Nothing was changed. "
+            + (
+                "First show replacements as one table, every row and column word for word, and say that the files in the columns Deleted "
+                "and Deleted with it go for good: there is no undo. Say also which sound is lost, if the new file does not have it. One "
+                "agreement to the whole table is enough. If the person refuses some rows, leave only the videos in Put instead of those "
+                "rows out of items and ask for a new plan. "
+                if table
+                else ""
+            )
+            + "Show the person the plan as a table, what goes where, and notes if there are any. After the "
+            "agreement repeat the same items with apply=true and this revision" + (", and with allow_replace=true" if table else ""),
         }
     if revision != actual:
         raise ServiceError(
             "Server",
             "the files or items have changed, nothing was done" if revision else "revision from the answer with apply=false is needed",
-            "Show the person the new plan and repeat with the new revision",
+            "Show the person the new replacements as one table, every row and column word for word, and the new plan, and ask for a new "
+            "agreement. Only after it repeat with apply=true, allow_replace=true and the new revision"
+            if table
+            else "Show the person the new plan and repeat with the new revision",
             revision=actual,
             plan=shown,
+            replacements=table,
         )
-    await carry_out(services, job, home, moves)
+    await carry_out(services, job, home, moves, old, record, [(r["old"], new) for r in going for new in r["new"]])
     sound = any(kind(m["to"], AUDIO) for m in moves)
     return {
         "status": "done",
         "copied": shown,
+        "replaced": table,
         "notes": notes,
         "hint": "The files are in the library, the downloads stay as they are. "
         + (
@@ -167,6 +198,20 @@ async def torrents_of(services: Services, items: list[Copy]) -> dict[str, tuple[
     return torrents
 
 
+def whole_paths(item: Copy, torrents: dict[str, tuple[str, list[File]]]) -> Copy:
+    """downloads shows names as they are in the torrent, without the folder of the downloads."""
+    if not item.hash:
+        if not PurePosixPath(item.path).is_absolute():
+            raise ServiceError(
+                "Server", f"does not know where this file is: {item.path}", "Pass the hash of its torrent with a name from downloads, or the whole path"
+            )
+        return item
+    folder = PurePosixPath(torrents[item.hash][0])
+    return item.model_copy(
+        update={"path": str(folder / item.path), "tracks": None if item.tracks is None else [str(folder / t) for t in item.tracks]}
+    )
+
+
 def holds(torrent: dict, path: str) -> bool:
     return PurePosixPath(path).is_relative_to(PurePosixPath(torrent.get("save_path") or "/") / torrent["name"])
 
@@ -188,9 +233,11 @@ async def import_first(services: Services, items: list[Copy]) -> None:
 
 
 def plan(
-    services: Services, home: Path, title: str, items: list[Copy], torrents: dict[str, tuple[str, list[File]]], by_plex: bool
-) -> tuple[list[dict[str, Any]], list[str]]:
-    """Every file to copy, the tracks of a video before the video. Refuses all of it when a single thing is not clear."""
+    services: Services, home: Path, title: str, items: list[Copy], torrents: dict[str, tuple[str, list[File]]], by_plex: bool,
+    allow_replace: bool,
+) -> tuple[list[dict[str, Any]], list[str], list[dict[str, Any]]]:  # fmt: skip
+    """Every file to copy, the tracks of a video before the video, notes, and what is replaced. Refuses all of it when a single
+    thing is not clear."""
     if len({Path(i.path).resolve() for i in items}) < len(items):
         raise ServiceError("Server", "a file is named twice", "Name every file once")
     services.media.folder(home.parent)
@@ -199,10 +246,14 @@ def plan(
     moves: list[dict[str, Any]] = []
     notes: list[str] = []
     busy: list[str] = []
+    twins: list[str] = []
     foreign: list[str] = []
+    going: dict[Path, dict[str, Any]] = {}
+    hosts: dict[str, Path] = {}
     if unread := shelf.unread():
         notes.append("Numbers that could not be read, look whether one of these is in the way: " + some(unread))
     for place, item in enumerate(items):
+        taken, leaving = [], set()
         services.media.check(item.path)
         video = Path(item.path)
         if not kind(video.name, VIDEO):
@@ -225,18 +276,29 @@ def plan(
         if item.only_tracks:
             source = beside_the_video(video, item, there, tracks, notes)
             files, folder, stem = tracks, source.parent, source.stem
+            hosts[video.name] = source
         else:
             files, folder = [*tracks, video], shelf.folder(item.season)
             stem = shelf.stem(item.season, item.episode, last)
             new = folder / (stem + video.suffix)
+            taken = [other for other in there if other != new or not same_size(video, new)]
+            if allow_replace:
+                for other in taken:
+                    if other in going:
+                        going[other]["new"].append(str(new))
+                        going[other]["columns"]["Put instead"] += f"; {video.name}, {human_size(video.stat().st_size)}"
+                    else:
+                        going[other] = replacement(other, video, new, shelf.known[other], around, home)
+            else:
+                busy += [f"{video.name}, {human_size(video.stat().st_size)}: the number is taken by {other}, {human_size(other.stat().st_size)}" for other in taken]
             # What lies beside a video that is already there belongs to it.
-            if not new.exists():
-                foreign += strangers(new, {folder / (stem + p.name[len(video.stem) :]) for p in tracks}, around)
-            busy += [f"{video.name}: the number is taken by {other}" for other in there if other != new or not same_size(video, new)]
+            leaving = {f["path"] for row in going.values() for f in row["files"]}
+            if not new.exists() or new in going:
+                foreign += strangers(new, {*map(Path, leaving)} | {folder / (stem + p.name[len(video.stem) :]) for p in tracks}, around)
         for other in items[:place]:
             numbers_of_other = Numbers(other.season, other.episode, other.last_episode or other.episode, 0, 0)
             if numbers_of_other.meets(item.season, item.episode, last):
-                busy.append(f"{video.name}: gets the same number as {PurePosixPath(other.path).name}")
+                twins.append(f"{video.name}: gets the same number as {PurePosixPath(other.path).name}")
         if by_plex and any(kind(p.name, AUDIO) for p in tracks):
             notes.append(
                 f"{video.name}: its sound is in separate files, Plex does not play them, and join_audio is closed after the rearrangement"
@@ -245,22 +307,60 @@ def plan(
             services.media.check(str(path))
             state, new = path.stat(), folder / (stem + path.name[len(video.stem) :])
             in_utf8(path, new)
-            if same_size(path, new):
+            # An old track that goes may well have the size of the new one.
+            if same_size(path, new) and str(new) not in leaving:
                 # A copy that was cut short is simply repeated.
                 notes.append(f"{new.name} is already in the library with the same size and is not copied again")
                 continue
-            moves.append({"from": str(path), "to": str(new), "size": state.st_size, "time": state.st_mtime_ns, "mode": mode})
+            moves.append({"from": str(path), "to": str(new), "size": state.st_size, "time": state.st_mtime_ns, "mode": mode, "late": bool(taken)})
+    if twins:
+        raise ServiceError(
+            "Server", "two files of items get the same number, nothing was done",
+            "Every number gets one file. Find out which is which, or ask the person which one to take, and leave the other out of items",
+            conflicts=twins,
+        )  # fmt: skip
     if busy:
         raise ServiceError(
             "Server",
             "some numbers are not free, nothing was done",
-            "Nothing is written over and nobody guesses another number: show the person both files and ask. It may be the same episode, "
-            "then no copy is needed; for its separate sound alone there is only_tracks",
+            "Nobody guesses another number. It may be the same episode, then no copy is needed; for its separate sound alone there is "
+            "only_tracks. Otherwise repeat all items at once with allow_replace=true and apply=false, without asking first: nothing is "
+            "changed, and the answer has one table of all replacements. Show it to the person and ask for one agreement to all of it",
             conflicts=busy,
         )
-    check_names(moves, home)
+    if mixed := [video for video, source in hosts.items() if source in going]:
+        raise ServiceError(
+            "Server", "the video that would get these separate tracks is replaced in the same plan, nothing was done",
+            "Give the whole new episode instead of only_tracks, or leave its video out of the replacements", files=mixed,
+        )  # fmt: skip
+    for row in going.values():
+        lost = sorted({*range(row["numbers"].first, row["numbers"].last + 1)} - {
+            n for i in items if not i.only_tracks and i.season == row["numbers"].season
+            for n in range(i.episode, (i.last_episode if i.last_episode is not None else i.episode) + 1)
+        })  # fmt: skip
+        row["columns"]["Left without a file"] = ", ".join(f"S{row['numbers'].season}E{n}" for n in lost) or "nothing"
+    check_names(moves, home, {Path(f["path"]) for row in going.values() for f in row["files"]})
     refuse_strangers(foreign)
-    return moves, notes
+    return moves, notes, list(going.values())
+
+
+def replacement(old: Path, video: Path, new: Path, held: Numbers, around: Neighbours, home: Path) -> dict[str, Any]:
+    """A row of the table. What lies beside the old video belongs to it and would be taken for the sound of the new one."""
+    files = []
+    for path in [old, *companions(old, around)]:
+        in_utf8(path, path)
+        state = path.stat()
+        files.append({"path": str(path), "size": state.st_size, "time": state.st_mtime_ns, "id": state.st_ino})
+    size, fresh = files[0]["size"], video.stat().st_size
+    return {
+        "old": str(old), "new": [str(new)], "numbers": held, "files": files,
+        "columns": {
+            "Number": f"S{held.season}E{held.first}" + (f"-{held.last}" if held.last > held.first else ""),
+            "Deleted": f"{old.relative_to(home)}, {human_size(size)}",
+            "Put instead": f"{video.name}, {human_size(fresh)}" + (", the same size, perhaps the same file" if size == fresh else ""),
+            "Deleted with it": "; ".join(str(Path(f["path"]).relative_to(home)) for f in files[1:]) or "nothing",
+        },
+    }  # fmt: skip
 
 
 def same_size(path: Path, new: Path) -> bool:
@@ -329,11 +429,11 @@ def torrent_tracks(video: Path, item: Copy, save_path: str, files: list[File]) -
     return sorted(Path(save_path) / names[i] for i in own[1:] if files[i].progress == 1), off
 
 
-def check_names(moves: list[dict[str, Any]], home: Path) -> None:
+def check_names(moves: list[dict[str, Any]], home: Path, going: set[Path]) -> None:
     folded = [m["to"].casefold() for m in moves]
     # Some file systems do not tell "a" from "A".
     twice = sorted({m["to"] for m in moves if folded.count(m["to"].casefold()) > 1})
-    taken = sorted(m["to"] for m in moves if os.path.lexists(m["to"]))
+    taken = sorted(m["to"] for m in moves if os.path.lexists(m["to"]) and Path(m["to"]) not in going)
     if twice or taken:
         raise ServiceError(
             "Server",
@@ -342,7 +442,7 @@ def check_names(moves: list[dict[str, Any]], home: Path) -> None:
             named_twice=twice,
             already_there=taken,
         )
-    closed_folders({existing(Path(m["to"]).parent) for m in moves})
+    closed_folders({existing(Path(m["to"]).parent) for m in moves} | {p.parent for p in going})
     if moves and shutil.disk_usage(existing(home)).free < sum(m["size"] for m in moves) + RESERVE:
         raise ServiceError("Server", "there is not enough space for the copies", "Tell the person")
 
@@ -350,8 +450,14 @@ def check_names(moves: list[dict[str, Any]], home: Path) -> None:
 # The work
 
 
-async def carry_out(services: Services, job: Job, home: Path, moves: list[dict[str, Any]]) -> None:
-    """Every copy is made under a hidden name first, so Plex and Sonarr never see a part of a file."""
+async def carry_out(
+    services: Services, job: Job, home: Path, moves: list[dict[str, Any]], old: list[dict[str, Any]], record: dict,
+    pairs: list[tuple[str, str]],
+) -> None:  # fmt: skip
+    """Every copy is made under a hidden name first, so Plex and Sonarr never see a part of a file.
+
+    Old files go last. At every moment an episode has its old file or its new one, and the same call again finishes the work.
+    """
     token = secrets.token_hex(4)
     for number, move in enumerate(moves):
         move["over"] = str(Path(move["to"]).parent / f"{HIDDEN}{token}-{number}")
@@ -365,9 +471,16 @@ async def carry_out(services: Services, job: Job, home: Path, moves: list[dict[s
             job.update(read=number)
         # The copies take minutes, and somebody may have begun to work meanwhile. The names themselves take a moment.
         await gate.alone(services, home)
+        await asyncio.to_thread(unchanged, old)
         for move in moves:
-            await asyncio.to_thread(rename, move["over"], move["to"])
-            named.append(move)
+            if not move["late"]:
+                await asyncio.to_thread(rename, move["over"], move["to"])
+                named.append(move)
+        if old and record["work"]:
+            # Before the first old file goes: a new name changes nothing of what the record knows a file by.
+            fresh = {m["to"]: m["over"] for m in moves}
+            changed = await asyncio.to_thread(orders.replaced, record, [(o, n, fresh.get(n, n)) for o, n in pairs])
+            await asyncio.to_thread(services.orders.put, changed)
         await asyncio.to_thread(settle, {str(Path(m["to"]).parent) for m in moves})
     except (OSError, ServiceError) as error:
         log.warning("Copying to %s stopped: %s", home.name, error)
@@ -379,6 +492,45 @@ async def carry_out(services: Services, job: Job, home: Path, moves: list[dict[s
             "Tell the person" if left or isinstance(error, OSError) else "Repeat in some minutes",
             copies_left=left,
         ) from error
+    if old:
+        try:
+            await asyncio.to_thread(take_places, [m for m in moves if m["late"]], old)
+        except OSError as error:
+            log.warning("Replacing in %s stopped: %s", home.name, error)
+            raise ServiceError(
+                "Server",
+                f"could not replace all the files: {error.strerror or error}. The new files are in the library or still hidden, no episode "
+                "is left without a file",
+                "Tell the person. When the cause is gone, repeat the same items with allow_replace=true and apply=false, then with the new "
+                "revision: what is done already is left out",
+            ) from error
+
+
+def unchanged(old: list[dict[str, Any]]) -> None:
+    for file in old:
+        if not orders.same(Path(file["path"]), file):
+            raise OSError(0, f"{Path(file['path']).name} has changed since the plan")
+
+
+def take_places(moves: list[dict[str, Any]], old: list[dict[str, Any]]) -> None:
+    """Old tracks go, new videos come, old videos go, new tracks come: whenever this stops, no video has the sound of another one."""
+    unchanged(old)
+    paths = {f["path"] for f in old}
+    for file in old:
+        if not kind(file["path"], VIDEO):
+            Path(file["path"]).unlink(missing_ok=True)
+    for move in moves:
+        if kind(move["to"], VIDEO):
+            # In one step: there is no moment without a file.
+            (os.replace if move["to"] in paths else rename)(move["over"], move["to"])
+    new = {m["to"] for m in moves}
+    for file in old:
+        if kind(file["path"], VIDEO) and file["path"] not in new:
+            Path(file["path"]).unlink(missing_ok=True)
+    for move in moves:
+        if not kind(move["to"], VIDEO):
+            rename(move["over"], move["to"])
+    settle({str(Path(p).parent) for p in paths | new})
 
 
 def sweep(home: Path) -> None:

@@ -1061,10 +1061,10 @@ class Shelf:
     def new(self, name, season, episode, **more):
         return copying.Copy(path=str(self.release / name), season=season, episode=episode, **{"hash": "h", **more})
 
-    async def _run(self, items, apply, revision, agreed):
+    async def _run(self, items, apply, revision, agreed, replace=False):
         job = jobs_module.Job("x")
         if isinstance(items[0], copying.Copy):
-            return await copying.copy(self.services, job, 1, list(items), apply, revision, agreed)
+            return await copying.copy(self.services, job, 1, list(items), apply, revision, agreed, replace)
         return await rearranging.rearrange(self.services, job, 1, list(items), apply, revision, agreed)
 
     async def plan(self, *items, agreed=False):
@@ -1072,6 +1072,10 @@ class Shelf:
 
     async def place(self, *items, agreed=False, revision=None):
         return await self._run(items, True, revision or (await self.plan(*items, agreed=agreed))["revision"], agreed)
+
+    async def replace(self, *items, revision=None):
+        shown = revision or (await self._run(items, False, None, False, True))["revision"]
+        return await self._run(items, True, shown, False, True)
 
     async def undo(self):
         return await rearranging.take_back(self.services, jobs_module.Job("x"), 1)
@@ -1129,7 +1133,7 @@ async def test_a_number_is_taken_whatever_the_title_is(tmp_path):
     await shelf.refused("numbers are not free", shelf.item(five, 1, 7, last_episode=8))
     shelf.share("S01E09.mkv", "x.mkv")
     await shelf.refused("numbers are not free", shelf.new("S01E09.mkv", 1, 9))
-    await shelf.refused("numbers are not free", shelf.new("S01E09.mkv", 1, 11), shelf.new("x.mkv", 1, 11))
+    await shelf.refused("get the same number", shelf.new("S01E09.mkv", 1, 11), shelf.new("x.mkv", 1, 11))
     await shelf.place(shelf.item(five, 1, 6), shelf.item(six, 1, 12))
     assert {"Season 01/Show - S01E06 - Title 5.mkv", "Season 01/Show - S01E12 - Title 6.mkv"} <= set(shelf.tree())
 
@@ -1389,6 +1393,7 @@ def stopped_at(number, error=Killed):
         patch.setattr(copying, "rename", watch(copying.rename))
         patch.setattr(orders, "write", watch(orders.write))
         patch.setattr(shutil, "copyfileobj", watch(shutil.copyfileobj))
+        patch.setattr(os, "replace", watch(os.replace))
         for name in ("mkdir", "unlink", "chmod"):
             patch.setattr(Path, name, watch(getattr(Path, name)))
         yield
@@ -1521,6 +1526,227 @@ async def test_a_copy_that_was_cut_short(tmp_path):
                 await shelf.place(*items)
                 assert seen(shelf) == after, steps
         assert steps > 8 and {p.name: x for p, x in downloads.items()} == {p.name: p.read_bytes() for p in shelf.release.rglob("*") if p.is_file()}
+
+
+def better(root):
+    """New files for three episodes: one with another name, one with the very same name, one for a file with two episodes."""
+    shelf = Shelf(
+        root, "Season 1/S.S1E1.WEB.[RU].mkv", "Season 1/S.S1E1.WEB.[RU].mka", "Season 1/S.S1E1.WEB.[RU].nfo", "Season 1/S.S1E2.mkv",
+        "Season 1/S.S1E2.mka",
+        "Season 1/S.S1E3-E4.avi", "Season 1/S.S1E5.mkv",
+    )  # fmt: skip
+    shelf.share("S01E01.mkv", "S01E01.mka", "S01E02.mkv", "S01E02.mka", "S01E03.mkv", "S01E06.mkv")
+    # Another size, otherwise it would be taken for the same file.
+    for end in ("mkv", "mka"):
+        (shelf.home / f"Season 1/S.S1E2.{end}").write_text(f"the old {end}")
+    return shelf, [shelf.new(f"S01E0{n}.mkv", 1, n) for n in (1, 2, 3, 6)]
+
+
+async def test_all_replacements_are_in_one_table(tmp_path):
+    shelf, items = better(tmp_path)
+    before = shelf.tree()
+    refused = await shelf.refused("numbers are not free", *items)
+    assert len(refused["conflicts"]) == 3
+    with pytest.raises(ServiceError) as error:
+        await shelf.plan(*items)
+    assert "allow_replace=true" in error.value.next_step
+    shown = await shelf._run(items, False, None, False, True)
+    assert shown["replacements"] == [
+        {"Number": "S1E1", "Deleted": "Season 1/S.S1E1.WEB.[RU].mkv, 60 B", "Put instead": "S01E01.mkv, 60 B, the same size, perhaps the same file",
+         "Deleted with it": "Season 1/S.S1E1.WEB.[RU].mka; Season 1/S.S1E1.WEB.[RU].nfo", "Left without a file": "nothing"},
+        {"Number": "S1E2", "Deleted": "Season 1/S.S1E2.mkv, 11 B", "Put instead": "S01E02.mkv, 60 B", "Deleted with it": "Season 1/S.S1E2.mka", "Left without a file": "nothing"},
+        {"Number": "S1E3-4", "Deleted": "Season 1/S.S1E3-E4.avi, 60 B", "Put instead": "S01E03.mkv, 60 B, the same size, perhaps the same file",
+         "Deleted with it": "nothing", "Left without a file": "S1E4"},
+    ]  # fmt: skip
+    assert "one table" in shown["hint"] and len(shown["plan"]) == 6 and seen(shelf) == before
+    # The agreement is to this table: without allow_replace, or after a change of an old file, nothing happens.
+    with pytest.raises(ServiceError, match="numbers are not free"):
+        await shelf.place(*items, revision=shown["revision"])
+    os.utime(shelf.home / "Season 1/S.S1E2.mkv", (7, 7))
+    with pytest.raises(ServiceError, match="have changed"):
+        await shelf.replace(*items, revision=shown["revision"])
+    assert seen(shelf) == before
+    done = await shelf.replace(*items)
+    assert len(done["replaced"]) == 3 and seen(shelf) == {
+        "Season 1/S.S1E1.mkv": "download S01E01.mkv", "Season 1/S.S1E1.mka": "download S01E01.mka", "Season 1/S.S1E2.mkv": "download S01E02.mkv",
+        "Season 1/S.S1E2.mka": "download S01E02.mka",
+        "Season 1/S.S1E3.mkv": "download S01E03.mkv", "Season 1/S.S1E5.mkv": "Season 1/S.S1E5.mkv", "Season 1/S.S1E6.mkv": "download S01E06.mkv",
+    }  # fmt: skip
+    assert (await shelf._run(items, False, None, False, True))["status"] == "no_changes"
+
+
+@pytest.mark.parametrize("error", [Killed, OSError(5, "Input/output error")])
+async def test_a_replacement_never_leaves_an_episode_without_a_file(tmp_path, error):
+    shelf, items = better(tmp_path / "whole")
+    await shelf.replace(*items)
+    after = seen(shelf)
+    for step in range(1, 40):
+        shelf, items = better(tmp_path / str(step))
+        before = shelf.tree()
+        shown = await shelf._run(items, False, None, False, True)
+        failed = None
+        with stopped_at(step, error), contextlib.suppress(Killed):
+            try:
+                await shelf.replace(*items, revision=shown["revision"])
+            except ServiceError as failure:
+                failed = failure
+        now = {k: v for k, v in shelf.tree().items() if ".media-agent" not in k}
+        for number in (1, 2, 3, 5):
+            whole = [n for n, text in now.items() if n.endswith(("mkv", "avi")) and f"S1E{number}" in n and text in {*before.values(), *after.values()}]
+            assert whole, (step, number, now)
+        # Whatever video is there, the sound beside it is its own.
+        for sound, text in now.items():
+            if sound.endswith("mka"):
+                fresh = text.startswith("download")
+                video = now.get("Season 1/S.S1E1.WEB.[RU].mkv" if "[RU]" in sound else sound.replace("mka", "mkv"), "")
+                assert video.startswith("download") == fresh and video, (step, sound, now)
+        if failed and "as it was" in failed.reason:
+            assert seen(shelf) == before, step
+        if (await shelf._run(items, False, None, False, True))["status"] == "preview":
+            await shelf.replace(*items)
+        assert seen(shelf) == after, (step, failed)
+
+
+async def test_the_undo_after_a_replacement_that_was_cut_short(tmp_path):
+    one, two = "Season 1/S.S1E1.mkv", "Season 1/S.S1E2.mkv"
+    for step in range(1, 25):
+        shelf = Shelf(tmp_path / str(step), one, two)
+        for name in (one, two):
+            (shelf.home / name).write_text(f"old {name}")
+        shelf.share("a.mkv", "b.mkv", "b.mka")
+        await shelf.place(shelf.item(one, 1, 2), shelf.item(two, 1, 1))
+        items = [shelf.new("a.mkv", 1, 1), shelf.new("b.mkv", 1, 2)]
+        shown = await shelf._run(items, False, None, False, True)
+        with stopped_at(step), contextlib.suppress(Killed):
+            await shelf.replace(*items, revision=shown["revision"])
+        if (await shelf._run(items, False, None, False, True))["status"] == "preview":
+            await shelf.replace(*items)
+        assert (await shelf.undo())["status"] == "restored", step
+        assert seen(shelf) == {two: "download a.mkv", one: "download b.mkv", one.replace("mkv", "mka"): "download b.mka"}, step
+
+
+@pytest.mark.parametrize("error", [Killed, OSError(5, "Input/output error")])
+async def test_the_undo_after_a_replacement_that_was_given_up(tmp_path, error):
+    """Nobody repeats it: every episode goes back to its old number with the file it has now."""
+    one, two = "Season 1/S.S1E1.WEB.mkv", "Season 1/S.S1E2.mkv"
+    seen_states = set()
+    for step in range(1, 25):
+        shelf = Shelf(tmp_path / str(step), one, two, "Season 1/S.S1E1.WEB.mka", "Season 1/S.S1E3.mkv")
+        for name in (one, two, "Season 1/S.S1E3.mkv"):
+            (shelf.home / name).write_text(f"old {name}")
+        shelf.share("a.mkv", "b.mkv", "c.mkv")
+        await shelf.place(shelf.item(one, 1, 2), shelf.item(two, 1, 1), agreed=True)
+        items = [shelf.new("a.mkv", 1, 1), shelf.new("b.mkv", 1, 2), shelf.new("c.mkv", 1, 3)]
+        shown = await shelf._run(items, False, None, False, True)
+        with stopped_at(step, error), contextlib.suppress(Killed, ServiceError):
+            await shelf.replace(*items, revision=shown["revision"])
+        now = {k: v for k, v in shelf.tree().items() if ".media-agent" not in k}
+        videos = [k for k in now if k.endswith("mkv")]
+        if len(videos) > 3:
+            continue  # An old and a new file of one episode side by side: both are there, and the person decides.
+        back = await shelf.undo()
+        after = {k: v for k, v in shelf.tree().items() if ".media-agent" not in k}
+        assert back["status"] in ("restored", "partly_restored") and "came_later" not in {k for k, v in back.items() if v}, (step, back)
+        texts = {n: next(v for k, v in after.items() if f"S1E{n}." in k and k.endswith("mkv")) for n in (1, 2, 3)}
+        assert texts[1] in (f"old {one}", "download b.mkv") and texts[2] in (f"old {two}", "download a.mkv"), (step, after)
+        assert texts[3] in ("old Season 1/S.S1E3.mkv", "download c.mkv")
+        seen_states.add(tuple(text.startswith("old") for text in texts.values()))
+    assert len(seen_states) > 2
+
+
+async def test_the_undo_when_files_without_an_heir_have_stayed(tmp_path):
+    """A double episode for two files, two versions for one: the replacement stops, nobody repeats it, and the old numbers are not forgotten."""
+    names = [f"Season 1/S.S1E{n}.mkv" for n in ("5-E6", "7.720p", "7.1080p")]
+    left = set()
+    for step in range(1, 25):
+        shelf = Shelf(tmp_path / str(step), *names)
+        for name in names:
+            (shelf.home / name).write_text(f"old {name}")
+        shelf.share("1.mkv", "2.mkv", "3.mkv")
+        await shelf.place(shelf.item(names[0], 1, 1, last_episode=2), shelf.item(names[1], 1, 3), shelf.item(names[2], 1, 3))
+        items = [shelf.new(f"{n}.mkv", 1, n) for n in (1, 2, 3)]
+        shown = await shelf._run(items, False, None, False, True)
+        with stopped_at(step, OSError(5, "Input/output error")), contextlib.suppress(ServiceError):
+            await shelf.replace(*items, revision=shown["revision"])
+        await shelf.undo()
+        after = {k: v for k, v in shelf.tree().items() if ".media-agent" not in k}
+        old = {k: v for k, v in after.items() if v.startswith("old ")}
+        # Whatever old file is still there has the very name it had before Plex.
+        assert all(v == f"old {k}" for k, v in old.items()), (step, after)
+        left.add(len(old))
+    assert {0, 3} <= left
+
+
+async def test_versions_and_doubles_are_replaced(tmp_path):
+    names = ("S.S1E1.720p.mkv", "S.S1E1.1080p.mkv", "S.S1E3-E4.mkv", "Subs/S.S1E1.720p.srt", "S.S1E5.mkv")
+    shelf = Shelf(tmp_path, *(f"Season 1/{n}" for n in names))
+    for name in names:
+        (shelf.home / "Season 1" / name).write_text(f"old {name}")
+    shelf.share("1.mkv", "3.mkv", "4.mkv")
+    await shelf.place(shelf.item("Season 1/S.S1E5.mkv", 1, 6))
+    items = [shelf.new("1.mkv", 1, 1), shelf.new("3.mkv", 1, 3), shelf.new("4.mkv", 1, 4)]
+    shown = await shelf._run(items, False, None, False, True)
+    rows = {r["Deleted"].split(",")[0].rpartition("/")[2]: r for r in shown["replacements"]}
+    assert set(rows) == {"S.S1E1.720p.mkv", "S.S1E1.1080p.mkv", "S.S1E3-E4.mkv"}
+    assert "3.mkv" in rows["S.S1E3-E4.mkv"]["Put instead"] and "4.mkv" in rows["S.S1E3-E4.mkv"]["Put instead"]
+    assert rows["S.S1E1.720p.mkv"]["Deleted with it"] == "Season 1/Subs/S.S1E1.720p.srt"
+    assert {r["Left without a file"] for r in rows.values()} == {"nothing"}
+    # A track that came after the table was shown is not in it.
+    shelf.put(shelf.home / "Season 1/S.S1E3-E4.ru.mka", "new here")
+    with pytest.raises(ServiceError, match="have changed") as error:
+        await shelf.replace(*items, revision=shown["revision"])
+    assert "new agreement" in error.value.next_step and "S.S1E3-E4.ru.mka" in str(error.value.details["replacements"])
+    await shelf.replace(*items)
+    assert sorted(seen(shelf)) == [f"Season 1/S.S1E{n}.mkv" for n in (1, 3, 4, 6)]
+    assert (await shelf.undo())["status"] == "restored" and "Season 1/S.S1E5.mkv" in seen(shelf)
+    # A name that cannot be written is said aloud.
+    (shelf.home / os.fsdecode(b"Season 1/S.S1E8.\xef\xf0.mkv")).write_text("x")
+    shelf.share("8.mkv")
+    with pytest.raises(ServiceError, match="UTF-8"):
+        await shelf._run([shelf.new("8.mkv", 1, 8)], False, None, False, True)
+
+
+async def test_replacements_that_would_mix_up_the_sound(tmp_path):
+    shelf = Shelf(tmp_path, "Season 1/S.S1E1-E2.mkv", "Season 1/S.S1E5.avi", "Season 1/S.S1E5.mka")
+    shelf.share("1.mkv", "2.mkv", "2.mka", "5.mkv", "5.mka")
+    items = [shelf.new("1.mkv", 1, 1), shelf.new("2.mkv", 1, 2, only_tracks=True)]
+    for order in (items, items[::-1]):
+        with pytest.raises(ServiceError, match="is replaced in the same plan"):
+            await shelf._run(order, False, None, False, True)
+    # The old track has the size of the new one and only another suffix of the video.
+    await shelf.replace(shelf.new("5.mkv", 1, 5))
+    assert seen(shelf) == {
+        "Season 1/S.S1E1-E2.mkv": "Season 1/S.S1E1-E2.mkv", "Season 1/S.S1E5.mkv": "download 5.mkv", "Season 1/S.S1E5.mka": "download 5.mka",
+    }  # fmt: skip
+
+
+async def test_the_undo_after_a_replacement(tmp_path):
+    """The new file gets the number of Sonarr that the old one had, and the undo is not closed by it."""
+    one, two, three = (f"Season 1/S.S1E{n}.WEB.mkv" for n in (1, 2, 3))
+    shelf = Shelf(tmp_path, one, two, three)
+    shelf.share("a.mkv", "b.mkv", "c.mkv")
+    for name in (one, two, three):
+        (shelf.home / name).write_text(f"old {name}")
+    await shelf.place(shelf.item(one, 2, 1), shelf.item(two, 1, 1))
+    # One that was moved, one that kept its number, one that came later and is replaced too.
+    await shelf.place(shelf.new("c.mkv", 1, 9))
+    (shelf.home / "Season 1/S.S1E9.mkv").write_text("came later")
+    await shelf.replace(shelf.new("a.mkv", 2, 1), shelf.new("b.mkv", 1, 3), shelf.new("c.mkv", 1, 9))
+    back = await shelf.undo()
+    assert back["status"] == "restored" and back["came_later"] == [str(shelf.home / "Season 1/S.S1E9.mkv")]
+    assert seen(shelf) == {
+        "Season 1/S.S1E1.mkv": "download a.mkv", two: f"old {two}", "Season 1/S.S1E3.mkv": "download b.mkv", "Season 1/S.S1E9.mkv": "download c.mkv",
+    }  # fmt: skip
+
+
+async def test_names_from_downloads_are_enough(tmp_path):
+    shelf = Shelf(tmp_path, "Season 1/S.S1E1.mkv")
+    shelf.share("07.mkv", "A/07.mka", "B/07.mka")
+    item = copying.Copy(path="R/07.mkv", season=1, episode=7, hash="h", tracks=["R/A/07.mka"])
+    await shelf.place(item)
+    assert seen(shelf)["Season 1/S.S1E7.mka"] == "download A/07.mka"
+    await shelf.refused("does not know where this file is", item.model_copy(update={"hash": None}))
+    await shelf.refused("already in the folder of the series", item.model_copy(update={"path": "../tv/Show/Season 1/S.S1E1.mkv"}))
 
 
 async def test_a_file_changed_in_the_middle_does_not_hold_the_others(tmp_path):
