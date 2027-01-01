@@ -23,8 +23,8 @@ COPY --from=builder /opt/venv /opt/venv
 COPY src/ /app/
 # They go into the extension for the Claude app, see build_extension.
 COPY bridge.ps1 bridge.sh /app/media_agent/extension/
-# A new volume takes the owner of this folder.
-RUN install -d -m 700 -o 10001 -g 10001 /state
+# A new volume takes the rights of this folder. The user may be another one, see FILES_USER, and nobody else sees the volume.
+RUN install -d -m 777 -o 10001 -g 10001 /state
 USER 10001:10001
 EXPOSE 8765
 HEALTHCHECK --interval=30s --timeout=5s --start-period=10s \

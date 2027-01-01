@@ -105,14 +105,15 @@ For episodes that are already in the library ask the agent: "join the sound of t
 
 ## Files of the videos
 
-The agent can look at frames of the videos to find out by the title on the screen which episode is inside. It can also rename episodes after another order, such as that of Plex, and copy from the downloads the ones that Sonarr does not know. It shows the plan first, and the work can be undone. For all this the server needs the folders that Sonarr sees as `/tv` and `/downloads`. Set them in `.env`, or in the variables of the stack:
+The agent can look at frames of the videos to find out by the title on the screen which episode is inside. It can also copy from the downloads the episodes and the sound that Sonarr could not import, and give the episodes the numbers of Plex. The order is always the same: the import, the copy, the join of the sound, and the numbers of Plex last. The server lets only one work into the library at a time and refuses one before its turn. The plan is shown first, and the numbers of Plex can be undone. Until then the server neither imports to such a series nor joins its sound. Sonarr itself does not know about the new numbers and may still import a new episode under its own. For all this the server needs the folders that Sonarr sees as `/tv` and `/downloads`. Set them in `.env`, or in the variables of the stack:
 
 | Variable | Value |
 | --- | --- |
 | `TV_FOLDER` | Folder of the series on the server, for example `/volume1/video/TV` |
 | `DOWNLOADS_FOLDER` | Folder of the downloads, for example `/volume1/public/downloads` |
+| `FILES_USER` | Owner of these files, the same as `PUID:PGID` of Sonarr, for example `1026:100` |
 
-The downloads are only read. In the folder of the series the server renames files as the user `10001`, so this user must be allowed to write there. Copies belong to it too and get the rights of the other files. Without the two folders everything else works. Then ask the agent: "check by the titles on the screen whether the episodes of season 3 are in their places".
+The downloads are only read. In the folder of the series the server renames files, and its copies belong to `FILES_USER`. Set it together with the folders: a server that already worked as another user cannot read what it has remembered until the volume belongs to the new one, `docker run --rm -v media-agent_memory:/state alpine chown -R 1026:100 /state`. Without these variables everything else works. Then ask the agent: "check by the titles on the screen whether the episodes of season 3 are in their places".
 
 ## Development
 

@@ -7,12 +7,14 @@ services:
     # The image is built here and is in no registry, so an update must never try to pull it.
     pull_policy: build
     restart: unless-stopped
+    # The owner of the videos, otherwise the server cannot open them, see README.md.
+    user: ${FILES_USER:-10001:10001}
     read_only: true
     tmpfs: [/tmp]
-    # The cookies of sites, see set_site_cookie, and the Russian titles that were found.
-    # For episode_titles and place_files. The paths inside are those of Sonarr and qBittorrent.
     volumes:
-      - state:/state
+      # The cookies of sites, the Russian titles that were found, and which series have the order of Plex.
+      - memory:/state
+      # The videos. The paths inside are those of Sonarr and qBittorrent.
       - ${TV_FOLDER:-no-tv}:/tv
       - ${DOWNLOADS_FOLDER:-no-downloads}:/downloads:ro
     cap_drop: [ALL]
@@ -44,4 +46,4 @@ volumes:
   # Empty ones stand in for the folders that are not set.
   no-tv:
   no-downloads:
-  state:
+  memory:

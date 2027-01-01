@@ -13,7 +13,7 @@ from mcp.server.mcpserver import Context, MCPServer
 from mcp_types import CallToolResult, TextContent, ToolAnnotations
 from pydantic import Field
 
-from .. import facts, instructions
+from .. import facts, gate, instructions
 from ..cards import card, cards
 from ..compact import human_size
 from ..errors import ServiceError
@@ -243,6 +243,8 @@ async def overview(
                 "library": await cards(services, library[offset : offset + LIBRARY_PAGE]),
                 "hint": None if library else "The library of Sonarr is empty",
             }
+            if followed := await gate.by_plex(services):
+                result["episodes_by_plex"] = followed
             if offset + LIBRARY_PAGE < len(library):
                 result["next_offset"] = offset + LIBRARY_PAGE
             return result
@@ -277,9 +279,15 @@ async def overview(
     series, every, missing = await asyncio.gather(
         sonarr.series_by_id(series_id), sonarr.episodes(series_id), sonarr.wanted()
     )
+    by_plex = (await gate.remembered(services, series))["by_plex"]
     result = {
         "series_id": series["id"],
         "card": card(series, every, missing),
+        "episodes_by_plex": by_plex,
+        "order": "The files have the numbers of Plex, so what Sonarr says about episodes, files and gaps of this series is not reliable: "
+        "take plex_order with series_id. import_files and join_audio are closed, what is new goes through copy_episodes"
+        if by_plex
+        else None,
         "tvdb_id": series.get("tvdbId"),
         "title": series["title"],
         "other_titles": list(dict.fromkeys(t["title"] for t in series.get("alternateTitles") or []))[:15],
@@ -320,6 +328,7 @@ async def wanted_list(services: Services) -> dict:
     return {
         "episodes_total": len(records),
         "series_total": len(shown),
+        "episodes_by_plex": await gate.by_plex(services),
         "wanted": await cards(services, shown, records),
         "hint": "Show the whole table and ask which series to start with"
         if shown

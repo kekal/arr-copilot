@@ -10,7 +10,7 @@ import httpx
 
 from stand import AGENT, RUSSIAN_DARK, TOKEN
 
-CHANGING = {"add_series", "grab_release", "import_files", "remove_from_queue", "update_sonarr_settings", "set_site_cookie", "choose_files", "join_audio", "place_files"}
+CHANGING = {"add_series", "grab_release", "import_files", "remove_from_queue", "update_sonarr_settings", "set_site_cookie", "choose_files", "join_audio", "copy_episodes", "rearrange_episodes", "mark_plex_order"}
 
 
 async def test_access(stand):
@@ -60,13 +60,16 @@ async def test_texts_and_hints_for_the_agent(agent, stand):
         text = (await client.call_tool("guide")).content[0].text
         assert "Do not trust the numbers" in text and "Limits" in text and text.endswith("reread this answer.")
         tools = {t.name: t for t in (await client.list_tools()).tools}
-    assert len(tools) == 21
+    assert len(tools) == 23
     # Clients cut long texts without a warning.
     assert all(len(t.description) <= 2000 for t in tools.values())
     first = {"series_overview", "wanted", "search_start", "pending_imports", "downloads", "sonarr_settings"}
     assert {n for n, t in tools.items() if "call guide first" in t.description} == first
     assert {name for name, tool in tools.items() if not tool.annotations.read_only_hint} == CHANGING
-    assert {n for n, t in tools.items() if t.annotations.destructive_hint} == {"import_files", "update_sonarr_settings", "place_files"}
+    # Every step in the library tells the whole order of the work.
+    steps = {"import_files", "copy_episodes", "join_audio", "rearrange_episodes", "mark_plex_order"}
+    assert {n for n, t in tools.items() if "One work at a time in the whole library" in t.description} == steps
+    assert {n for n, t in tools.items() if t.annotations.destructive_hint} == {"import_files", "update_sonarr_settings", "rearrange_episodes"}
     assert all(
         t.description and t.output_schema is None and t.annotations.idempotent_hint is not None for t in tools.values()
     )
@@ -106,7 +109,7 @@ async def test_a_cookie_survives_a_restart(agent, stand, dark):
 async def test_nothing_else_is_written(stand):
     listed = await stand.run("media-agent", "find", "/state", "/tmp", "-type", "f")
     known = {"/state/cookies.json", "/state/titles.json"}
-    assert {name for name in listed.split() if not name.startswith("/state/places/")} <= known
+    assert {name for name in listed.split() if not name.startswith("/state/orders/")} <= known
 
 
 async def test_changed_key_of_sonarr_is_picked_up(agent, stand, dark):

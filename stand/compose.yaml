@@ -54,7 +54,7 @@ services:
     image: media-agent-stand
     container_name: media-agent-stand
     ports: !override ["18765:8765"]
-    volumes: !override ["state:/state", "data:/data"]
+    volumes: !override ["memory:/state", "data:/data"]
     environment: &agent
       MCP_TOKEN: stand-token-0123456789
       ALLOWED_HOSTS: ""
@@ -105,5 +105,5 @@ services:
     command: pytest -p no:cacheprovider
 
 volumes:
-  state:
+  memory:
   data:

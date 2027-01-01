@@ -1,17 +1,20 @@
 """plex_order, episode_titles."""
 
 import asyncio
-from pathlib import PurePosixPath
+from collections import Counter
+from pathlib import Path, PurePosixPath
 from typing import Annotated, Any
 
 from mcp.server.mcpserver import Context, MCPServer
 from mcp_types import CallToolResult, ToolAnnotations
 from pydantic import Field
 
-from .. import frames, instructions
+from .. import facts, frames, gate, instructions
+from ..cards import by_season
 from ..errors import ServiceError
 from ..jobs import Job
-from ..rows import natural
+from ..library import Shelf, numbers, some
+from ..rows import natural, season_and_episodes
 from ..services import IMAGES, Services
 from ..titles import simple
 from ..torrent import VIDEO
@@ -35,7 +38,8 @@ def register(mcp: MCPServer, services: Services) -> None:
             list[int] | None, Field(description="Seasons of Plex, 0 are specials. Empty: all of them, a page for each")
         ] = None,
         series_id: Annotated[
-            int | None, Field(description="Id from series_overview: the episodes of Sonarr are put beside those of Plex")
+            int | None,
+            Field(description="Id from series_overview: the episode of Sonarr, the file on the disk and the number in the release stand beside"),
         ] = None,
     ) -> CallToolResult:
         return await services.run(ctx, "plex_order", lambda job: order(services, job, url, seasons or [], series_id))
@@ -44,7 +48,7 @@ def register(mcp: MCPServer, services: Services) -> None:
     async def episode_titles(
         ctx: Context,
         series_id: Annotated[int | None, Field(description="Files of this series in the library, together with season")] = None,
-        season: Annotated[int | None, Field(ge=0, description="The season in Sonarr")] = None,
+        season: Annotated[int | None, Field(ge=0, description="The season in the names of the files")] = None,
         hash: Annotated[str | None, Field(description="Files of this download, the hash from downloads")] = None,
         paths: Annotated[
             list[str] | None, Field(description="These files only, for example those without a title on the first pictures")
@@ -87,21 +91,15 @@ async def order(services: Services, job: Job, url: str, wanted: list[int], serie
     if not found:
         raise ServiceError("Plex", "; ".join(problems), "Tell the person that the order could not be read, do not make it up")
     result: dict[str, Any] = {"show": slug, "all_seasons": known, "problems": problems}
-    pairs: dict[tuple[int, int], str] = {}
+    beside: dict[tuple[int, int], dict[str, str | None]] = {}
     if series_id is not None:
-        series = await services.sonarr.series_by_id(series_id)
-        every = await services.sonarr.episodes(series_id)
-        pairs, left = pair(found, every)
-        result["sonarr"] = {
-            "title": series["title"],
-            "year": series.get("year"),
-            "without_a_pair": left if set(found) == set(known) else None,
-        }
+        whole = set(found) == set(known)
+        beside, result["sonarr"] = await compare(services, series_id, found, whole)
     result["seasons"] = [
         {
             "season": season,
             "episodes": [
-                {"episode": number, "title": title or None, "sonarr": pairs.get((season, number))}
+                {"episode": number, "title": title or None, **beside.get((season, number), {})}
                 for number, title in episodes.items()
             ],
         }
@@ -114,14 +112,107 @@ async def order(services: Services, job: Job, url: str, wanted: list[int], serie
             if set(found) == set(known)
             else ", among the seasons that were read: another season of Plex may have the same title"
         )
-        + ". Match the rest yourself; what is not certain, ask the person"
+        + ". file is the number in the name of the file in the library, release the number the episode had in the release it was "
+        "imported from. "
+        + (
+            "files_without_a_pair are in the library, but nothing tells which episode of Plex they are. "
+            if set(found) == set(known) and not result["sonarr"]["problem"]
+            else "Which files of the library have no pair is not known this time. "
+        )
+        + "Match the rest "
+        "yourself by titles, history, sizes and episode_titles; what is not certain, ask the person"
         if series_id is not None
         else "Pass series_id to see the episodes of Sonarr beside them"
     )
     return result
 
 
-def pair(plex: dict[int, dict[int, str]], sonarr: list[dict]) -> tuple[dict[tuple[int, int], str], list[str]]:
+async def compare(
+    services: Services, series_id: int, plex: dict[int, dict[int, str]], whole: bool
+) -> tuple[dict[tuple[int, int], dict[str, str | None]], dict[str, Any]]:
+    """What Sonarr, the disk and the history say about every episode of Plex. Worked out anew every time: all of them change."""
+    series, every, history = await asyncio.gather(
+        services.sonarr.series_by_id(series_id), services.sonarr.episodes(series_id), services.sonarr.series_history(series_id)
+    )
+    by_plex = (await gate.remembered(services, series))["by_plex"]
+    pairs, unpaired = pair(plex, every)
+    releases = numbers_in_releases(history)
+    left = [text + (f", in the release {releases[e['id']]}" if e["id"] in releases else "") for e, text in unpaired]
+    replaced = without_their_import(history)
+    # The number of an episode and the names of its files.
+    files: dict[tuple[int, int], set[str]] = {}
+    texts: dict[tuple[int, int], str] = {}
+    unread: list[str] = []
+    problem = None
+    try:
+        await asyncio.to_thread(services.media.folder, Path(series["path"]).parent)
+        shelf = await asyncio.to_thread(Shelf, Path(series["path"]), series["title"])
+        for path, n in shelf.known.items():
+            for episode in range(n.first, n.last + 1):
+                files.setdefault((n.season, episode), set()).add(path.name)
+                # A file with several episodes is one file in every row.
+                texts[n.season, episode] = f"S{n.season}E{n.first}" + (f"-{n.last}" if n.last > n.first else "")
+        unread = shelf.unread()
+    except ServiceError as error:
+        problem = f"The files on the disk are not known: the server {error.reason}. {error.next_step}"
+    beside: dict[tuple[int, int], dict[str, str | None]] = {}
+    used, foreign = set(), []
+    for season, episodes in plex.items():
+        for number in episodes:
+            own = pairs.get((season, number))
+            place = (season, number) if by_plex else (own["seasonNumber"], own["episodeNumber"]) if own else None
+            if place in files:
+                used.add(place)
+                if own and (own["id"] not in releases or own["id"] in replaced) and not by_plex:
+                    foreign.append(own)
+            beside[season, number] = {
+                "sonarr": name_of(own) if own else None,
+                "file": texts.get(place),
+                "release": releases.get(own["id"]) if own else None,
+            }
+    names = set().union(*(files[place] for place in used))
+    return beside, {
+        "title": series["title"],
+        "year": series.get("year"),
+        "episodes_by_plex": by_plex,
+        "without_a_pair": left if whole else None,
+        "files_without_a_pair": some([*sorted(set().union(*files.values()) - names, key=natural), *unread], 100) if whole else None,
+        # Put there by a person or by copy_episodes, so the number may mean another episode than in Sonarr.
+        "files_sonarr_did_not_import": by_season(foreign),
+        "problem": problem,
+    }
+
+
+def numbers_in_releases(history: list[dict]) -> dict[int, str]:
+    """The number every episode had in the name of the file it was imported from, by the last import."""
+    found = {}
+    for record in sorted(history, key=lambda r: r["date"]):
+        path = (record.get("data") or {}).get("droppedPath")
+        if record["eventType"] != facts.IMPORTED or not path:
+            continue
+        stem = PurePosixPath(path.replace("\\", "/")).stem
+        if stated := numbers(stem):
+            text = f"S{stated.season}E{stated.first}" + (f"-{stated.last}" if stated.last > stated.first else "")
+        elif stated := season_and_episodes(stem):
+            text = f"S{stated[0]}E" + "-".join(str(n) for n in stated[1])
+        else:
+            text = stem[:60]
+        found[record["episodeId"]] = text
+    return found
+
+
+def without_their_import(history: list[dict]) -> set[int]:
+    """Episodes whose imported file has gone since: a file that is there now came another way."""
+    gone: set[int] = set()
+    for record in sorted(history, key=lambda r: r["date"]):
+        if record["eventType"] == facts.IMPORTED:
+            gone.discard(record["episodeId"])
+        elif record["eventType"] == "episodeFileDeleted" and (record.get("data") or {}).get("reason") != "Upgrade":
+            gone.add(record["episodeId"])
+    return gone
+
+
+def pair(plex: dict[int, dict[int, str]], sonarr: list[dict]) -> tuple[dict[tuple[int, int], dict], list[tuple[dict, str]]]:
     """Episodes with the same title, one on each side; nothing alike is matched here. And what is left in Sonarr."""
     ours: dict[str, list[tuple[int, int]]] = {}
     theirs: dict[str, list[dict]] = {}
@@ -134,9 +225,9 @@ def pair(plex: dict[int, dict[int, str]], sonarr: list[dict]) -> tuple[dict[tupl
     for title, places in ours.items():
         same = theirs.get(title, [])
         if title and len(places) == len(same) == 1:
-            pairs[places[0]] = name_of(same[0])
+            pairs[places[0]] = same[0]
             taken.add(same[0]["id"])
-    return pairs, [f"{name_of(e)} {e.get('title')}" for e in sonarr if e["id"] not in taken]
+    return pairs, [(e, f"{name_of(e)} {e.get('title')}") for e in sonarr if e["id"] not in taken]
 
 
 def name_of(episode: dict) -> str:
@@ -152,7 +243,7 @@ async def titles(
         moments.append(start + step * len(moments))
     if not 1 <= len(moments) <= MAX_MOMENTS:
         raise ServiceError("Server", f"1 to {MAX_MOMENTS} frames of an episode are possible", "Correct start, end and step")
-    files, unseen, late = await chosen_files(services, series_id, season, torrent_hash, paths)
+    files, missing = await chosen_files(services, series_id, season, torrent_hash, paths)
     total = len(files)
     if sample and sample < total:
         # The first and the last episodes of a season are the ones that differ.
@@ -199,8 +290,7 @@ async def titles(
         "pictures": rows,
         "paths": shown,
         "problems": problems,
-        "not_seen": unseen,
-        "not_downloaded_yet": late,
+        **missing,
         "hint": "lines tells what is on every line of a picture from the top, with the moments of its frames from the left; a red "
         "line parts the files, a black frame can also mean that there is no frame at this moment, past the end for example. Read the titles from the pictures. No title for some "
         "files: ask for them in paths with other moments. Never write a title that is not seen",
@@ -210,9 +300,10 @@ async def titles(
 
 async def chosen_files(
     services: Services, series_id: int | None, season: int | None, torrent_hash: str | None, paths: list[str] | None
-) -> tuple[list[dict], list[str], list[str]]:
-    """Paths the server can open, with a short label for the picture, those it does not see and those that are not complete."""
+) -> tuple[list[dict], dict[str, list[str]]]:
+    """Paths the server can open, with a short label for the picture, and those that cannot be shown."""
     late: list[str] = []
+    unread: list[str] = []
     if sum((series_id is not None, bool(torrent_hash), bool(paths))) != 1:
         raise ServiceError("Server", "one source of files is needed", "Pass series_id with season, or hash, or paths")
     if paths:
@@ -228,25 +319,36 @@ async def chosen_files(
     else:
         if season is None:
             raise ServiceError("Server", "series_id needs season", "Pass season")
-        episodes = await services.sonarr.episodes(series_id, season)
-        found = []
-        for file in await services.sonarr.episode_files(series_id):
-            own = [e["episodeNumber"] for e in episodes if e.get("episodeFileId") == file["id"]]
-            if own:
-                found.append((file["path"], f"S{season}E" + "-".join(str(n) for n in sorted({min(own), max(own)}))))
+        # The disk and not Sonarr, which does not know the episodes that TheTVDB does not have.
+        series = await services.sonarr.series_by_id(series_id)
+        await asyncio.to_thread(services.media.folder, Path(series["path"]).parent)
+        shelf = await asyncio.to_thread(Shelf, Path(series["path"]), series["title"])
+        unread = [str(p) for p in shelf.videos if p not in shelf.known]
+        found, times = [], Counter()
+        for path, own in shelf.known.items():
+            if own.season == season:
+                label = f"S{season}E{own.first}" + (f"-{own.last}" if own.last > own.first else "")
+                times[label] += 1
+                found.append((str(path), label if times[label] == 1 else f"{label} ({times[label]})"))
     videos = [(path, label) for path, label in found if PurePosixPath(path).suffix.lower() in VIDEO]
     if not videos:
+        if unread:
+            raise ServiceError(
+                "Server", f"no name in the library states an episode of season {season}",
+                "The numbers of these files cannot be read from their names. Pass those that are needed in paths", files=unread[:200],
+            )  # fmt: skip
         reason = "no video is downloaded completely yet" if late else "there are no video files"
         raise ServiceError("Server", reason, "Look at downloads with hash" if late else "Check the season, the hash or the paths")
     videos.sort(key=lambda item: natural(item[1] or item[0]))
     # A disk may be asleep, and the others must not wait for it.
     good, unseen = await asyncio.to_thread(seen, services, videos, strict=bool(paths))
     # The names of releases are long and alike, so a file without an episode is shown by its place in the list.
-    return [{"path": path, "label": label or f"#{place}"} for place, (path, label) in enumerate(good, 1)], unseen, late
+    files = [{"path": path, "label": label or f"#{place}"} for place, (path, label) in enumerate(good, 1)]
+    return files, {"not_seen": unseen, "not_downloaded_yet": late, "without_a_number_in_the_name": unread[:50]}
 
 
 def seen(services: Services, videos: list[tuple[str, str | None]], strict: bool) -> tuple[list, list[str]]:
-    """Sonarr may still remember the old name of a renamed file, and one such file must not close a whole season."""
+    """One file that cannot be opened must not close a whole season."""
     good, unseen = [], []
     for path, label in videos:
         try:

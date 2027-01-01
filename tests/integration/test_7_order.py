@@ -20,7 +20,8 @@ async def test_the_order_of_plex(agent, stand, dark):
     await stand.tracker()
     found = await agent.finish_or(await agent.call("plex_order", url=f"{SHOW}/season/1", series_id=dark))
     first = next(s for s in found["seasons"] if s["season"] == 1)["episodes"]
-    assert first[:2] == [
+    # The table also has the file on the disk and the number in the release, when the tests before have imported something.
+    assert [{k: v for k, v in e.items() if k not in ("file", "release")} for e in first[:2]] == [
         {"episode": 1, "title": "Lies", "sonarr": "S1E2"},
         {"episode": 2, "title": "Secrets", "sonarr": "S1E1"},
     ]
@@ -57,24 +58,67 @@ async def test_frames_of_a_download(agent, stand, dark):
     await agent.fail("episode_titles", series_id=dark)
 
 
-async def test_an_episode_that_sonarr_cannot_import(agent, stand, dark):
-    """From the downloads into the folder of the series, under a number that TheTVDB does not have, and back."""
+async def test_from_the_downloads_to_the_order_of_plex(agent, stand, dark):
+    """An episode TheTVDB does not have: copied, its sound joined or left, numbered as in Plex, and the way back."""
     home, video = Path("/data/tv/Dark"), "/data/downloads/Orphan/Orphan - 08.mkv"
     job_id, _, found = await agent.search(dark, source="jackett", queries=["Orphan"])
     torrent = (await agent.call("grab_release", job_id=job_id, release_id=topic(found, "Orphan")["release_id"]))["hash"]
     await complete(stand, torrent)
-    before = {p: p.stat().st_size for p in home.rglob("*") if p.is_file()} if home.exists() else {}
+    await stand.waiting(torrent)
+
+    def disk():
+        return {p: p.stat().st_size for p in home.rglob("*") if p.is_file()} if home.exists() else {}
+
+    before = disk()
     home.mkdir(parents=True, exist_ok=True)
     for folder in [home, *(p for p in home.rglob("*") if p.is_dir())]:
         folder.chmod(0o777)
     asked = {"series_id": dark, "items": [{"path": video, "season": 7, "episode": 8, "hash": torrent}]}
-    shown = await agent.call("place_files", **asked)
-    assert shown["status"] == "preview" and [m["how"] for m in shown["plan"]] == ["copy", "copy"]
-    new = Path(shown["plan"][0]["to"])
+    # The import comes first. Sonarr can import nothing of this release.
+    assert "still waits for an import" in (await agent.fail("copy_episodes", **asked))["error"]
+    asked["nothing_to_import"] = True
+    shown = await agent.call("copy_episodes", **asked)
+    assert shown["status"] == "preview" and shown["numbers"] == "of the release" and len(shown["plan"]) == 2
+    new = next(Path(m["to"]) for m in shown["plan"] if m["to"].endswith(".mkv"))
     assert "S7E8" in new.name.replace("S07E08", "S7E8") and new.is_relative_to(home) and not new.exists()
-    assert "nothing was done" in (await agent.fail("place_files", **asked, apply=True, revision="0" * 16))["error"]
-    done = await agent.finish_or(await agent.call("place_files", **asked, apply=True, revision=shown["revision"]))
+    assert "nothing was done" in (await agent.fail("copy_episodes", **asked, apply=True, revision="0" * 16))["error"]
+    done = await agent.finish_or(await agent.call("copy_episodes", **asked, apply=True, revision=shown["revision"]))
     assert done["status"] == "done" and new.read_bytes() == Path(video).read_bytes() and new.with_suffix(".mka").exists()
-    back = await agent.finish_or(await agent.call("place_files", series_id=dark, undo=done["work_id"]))
-    assert back["status"] == "restored" and Path(video).exists()
-    assert {p: p.stat().st_size for p in home.rglob("*") if p.is_file()} == before
+    assert (await agent.call("copy_episodes", **asked))["status"] == "no_changes"
+
+    # Sound that is not joined stops the last step until the person agrees.
+    order = {"series_id": dark, "items": [{"path": str(new), "season": 7, "episode": 9}]}
+    refused = await agent.fail("rearrange_episodes", **order)
+    if "waits for an import" in refused["error"]:
+        # Left by the tests before this one.
+        waiting = {r["downloadId"] for r in await stand.queue() if r.get("seriesId") == dark}
+        await agent.call("remove_from_queue", download_ids=sorted(waiting))
+        refused = await agent.fail("rearrange_episodes", **order)
+    assert "sound in separate files" in refused["error"] and new.name in refused["videos_with_separate_sound"]
+    shown = await agent.call("rearrange_episodes", **order, leave_sound=True)
+    done = await agent.finish_or(
+        await agent.call("rearrange_episodes", **order, leave_sound=True, apply=True, revision=shown["revision"])
+    )
+    assert done["status"] == "done" and not new.exists()
+
+    # The door is closed, also after a restart of the server.
+    await stand.restart("media-agent")
+    overview = await agent.call("series_overview", series_id=dark)
+    assert overview["episodes_by_plex"] is True and "copy_episodes" in overview["order"]
+    assert "Dark" in (await agent.call("series_overview"))["episodes_by_plex"]
+    assert "order of Plex" in (await agent.fail("join_audio", series_id=dark))["error"]
+    refused = await agent.fail("import_files", download_id=torrent, series_id=dark, items=[{"path": video, "episode_ids": [1]}])
+    assert "order of Plex" in refused["error"] and "undo=true" in refused["next_step"]
+    job_id, _, found = await agent.search(dark, source="jackett", queries=["Orphan"])
+    refused = await agent.fail("grab_release", job_id=job_id, release_id=topic(found, "Orphan")["release_id"])
+    assert "Nothing was downloaded" in refused["error"] and "with_category=false" in refused["next_step"]
+    table = await agent.finish_or(await agent.call("plex_order", url=SHOW, seasons=[1], series_id=dark))
+    assert table["sonarr"]["episodes_by_plex"] is True
+
+    back = await agent.finish_or(await agent.call("rearrange_episodes", series_id=dark, undo=True))
+    assert back["status"] == "restored" and back["episodes_by_plex"] is False and new.exists() and Path(video).exists()
+    assert (await agent.call("mark_plex_order", series_id=dark, by_plex=True))["episodes_by_plex"]
+    assert not (await agent.call("mark_plex_order", series_id=dark, by_plex=False))["episodes_by_plex"]
+    for path in (new, new.with_suffix(".mka")):
+        path.unlink()
+    assert disk() == before

@@ -7,6 +7,12 @@ from .errors import ServiceError
 SETTINGS = "The person sets TV_FOLDER and DOWNLOADS_FOLDER in the settings of the server, see README.md"
 
 
+def closed(path: str) -> ServiceError:
+    return ServiceError(
+        "Server", f"is not allowed to open {path}", "The person sets FILES_USER, the owner of the files, in the settings of the server, see README.md"
+    )
+
+
 class Media:
     """Folders of videos the server may open, under the same paths as in Sonarr and qBittorrent."""
 
@@ -23,12 +29,20 @@ class Media:
         )
 
     def check(self, path: str) -> None:
-        self._root(Path(path))
-        if not Path(path).is_file():
+        try:
+            self._root(Path(path))
+            found = Path(path).is_file()
+        except PermissionError:
+            raise closed(path) from None
+        if not found:
             raise ServiceError("Server", f"does not see the file {path}", f"Check the path. If it is right: {SETTINGS}")
 
     def folder(self, path: Path) -> None:
         """A place for new files. An empty root means that no real folder is connected, and files there would be lost."""
-        root = self._root(path)
-        if not path.is_dir() or not any(root.iterdir()):
+        try:
+            root = self._root(path)
+            found = path.is_dir() and any(root.iterdir())
+        except PermissionError:
+            raise closed(str(path)) from None
+        if not found:
             raise ServiceError("Server", f"does not see the folder {path}", SETTINGS)

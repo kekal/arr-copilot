@@ -21,6 +21,7 @@ from .errors import ServiceError
 from .jobs import Job, Jobs
 from .journal import Journal
 from .media import Media
+from .orders import Orders
 from .pages import Descriptions
 from .plex import Plex
 from .titles import Names
@@ -47,7 +48,8 @@ class Services:
     plex: Plex = field(init=False)
     media: Media = field(init=False)
     names: Names = field(init=False)
-    # Something the person has to know whatever they ask about, see tools/place.py.
+    orders: Orders = field(init=False)
+    # Something the person has to know whatever they ask about, see gate.py.
     attention: str | None = None
 
     def __post_init__(self) -> None:
@@ -55,6 +57,7 @@ class Services:
         self.plex = Plex(self.web, self.config.plex_url)
         self.media = Media(self.config.media_folders)
         folder = self.config.state_folder
+        self.orders = Orders(folder)
         self.names = Names(self.guides, Path(folder) / "titles.json" if folder else None)
 
     @classmethod

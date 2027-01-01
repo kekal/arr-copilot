@@ -332,13 +332,13 @@ async def test_sound_is_joined_with_the_video_after_the_import(agent, stand, dar
         # The same on request, for a file that was imported before the script came. Nothing to join is not an error.
         for left in path.parent.parent.rglob("*.mka"):
             left.unlink()  # noise of another test
-        nothing = await agent.finish_or(await agent.call("join_audio", series_id=dark))
+        nothing = await agent.finish_or(await agent.call("join_audio", series_id=dark, nothing_to_import=True))
         assert "joined" not in nothing and "No video" in nothing["hint"]
         path.write_bytes(Path(items[0]["path"]).read_bytes())
         path.with_suffix(".mka").write_bytes(Path(items[0]["path"]).with_suffix(".mka").read_bytes())
         await stand.run_command("RescanSeries", seriesId=dark)
         earlier = {c["id"] for c in await stand.sonarr("GET", "/command")}
-        asked = await agent.finish_or(await agent.call("join_audio", series_id=dark))
+        asked = await agent.finish_or(await agent.call("join_audio", series_id=dark, nothing_to_import=True))
         assert [j["episode"] for j in asked["joined"]] == ["S01E10"] and "problem" not in asked
         # Only this series is read again: a whole library takes minutes.
         ours = [c["body"] for c in await stand.sonarr("GET", "/command") if c["name"] == "RescanSeries" and c["id"] not in earlier]
@@ -346,7 +346,7 @@ async def test_sound_is_joined_with_the_video_after_the_import(agent, stand, dar
         assert "rus" in asked["joined"][0]["audio_languages"] and not path.with_suffix(".mka").exists()
         # What cannot be joined is reported and stays as it was.
         path.with_suffix(".mka").write_bytes(b"noise")
-        broken = await agent.finish_or(await agent.call("join_audio", series_id=dark))
+        broken = await agent.finish_or(await agent.call("join_audio", series_id=dark, nothing_to_import=True))
         assert "not joined" in broken["problem"] and path.with_suffix(".mka").read_bytes() == b"noise"
         path.with_suffix(".mka").unlink()
         assert not [t for t in await stand.sonarr("GET", "/tag") if t["label"].startswith("join-audio")]
@@ -354,7 +354,7 @@ async def test_sound_is_joined_with_the_video_after_the_import(agent, stand, dar
         for script in await stand.sonarr("GET", "/notification"):
             await stand.sonarr("DELETE", f"/notification/{script['id']}")
         await stand.sonarr("PUT", "/config/mediamanagement", json=settings)
-    assert "no custom script" in (await agent.fail("join_audio", series_id=dark))["error"]
+    assert "no custom script" in (await agent.fail("join_audio", series_id=dark, nothing_to_import=True))["error"]
 
 
 async def test_a_part_first_and_the_rest_later(agent, stand, dark):

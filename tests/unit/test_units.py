@@ -9,6 +9,7 @@ import json
 import logging
 import os
 import random
+import re
 import shutil
 import time
 from datetime import UTC, datetime, timedelta
@@ -26,7 +27,7 @@ from PIL import Image
 from starlette.requests import Request
 from starlette.responses import Response
 
-from media_agent import frames
+from media_agent import frames, gate, orders
 from media_agent import jobs as jobs_module
 from media_agent import pages as pages_module
 from media_agent import web as web_module
@@ -44,7 +45,9 @@ from media_agent.files import rename
 from media_agent.jobs import Jobs
 from media_agent.journal import Journal
 from media_agent.main import Guard, LoggingServer
+from media_agent.library import numbers, separate_sound
 from media_agent.media import Media
+from media_agent.orders import Orders
 from media_agent.pages import Descriptions, decode, describe
 from media_agent.plex import Plex, episodes_of, seasons_of
 from media_agent.pending import cells, state, table
@@ -52,13 +55,13 @@ from media_agent.rows import episodes, episodes_in_title, height, row, sound_ins
 from media_agent.selection import all_but, find_files, with_tracks
 from media_agent.titles import Names, base, from_releases, originals, search_names
 from media_agent.tools.logs import line
+from media_agent.tools import copying, rearranging
 from media_agent.tools import imports as imports_module
-from media_agent.tools import place as place_module
+from media_agent.tools import order as order_module
 from media_agent.tools import search as search_module
 from media_agent.tools.grab import change_files
 from media_agent.tools.imports import file_of, track_plan
 from media_agent.tools.order import pair, titles
-from media_agent.tools.place import numbers
 from media_agent.tools.search import EPISODE_SUFFIX, Unique, jackett_release, load_torrent, match_series
 from media_agent.tools.settings import difference, set_fields, specification
 from media_agent.torrent import Torrent, TorrentError, magnet_hash, parse_torrent
@@ -966,8 +969,8 @@ def test_only_the_same_titles_are_paired():
     plex = {1: {1: "Second!", 2: "First", 3: "Twice", 4: "Almost the same", 5: "", 6: "TBA"}}
     ours = [episode(1, 1, "First"), episode(1, 2, "second"), episode(1, 3, "Twice"), episode(2, 1, "Twice"), episode(1, 4, "Almost same"), episode(1, 5, "")]
     pairs, left = pair(plex, ours)
-    assert pairs == {(1, 1): "S1E2", (1, 2): "S1E1"}
-    assert left == ["S1E3 Twice", "S2E1 Twice", "S1E4 Almost same", "S1E5 "]
+    assert {place: e["episodeNumber"] for place, e in pairs.items()} == {(1, 1): 2, (1, 2): 1}
+    assert [text for _, text in left] == ["S1E3 Twice", "S2E1 Twice", "S1E4 Almost same", "S1E5 "]
 
 
 def test_a_page_of_frames_is_read_by_the_model_as_it_is():
@@ -1000,11 +1003,11 @@ async def test_frames_of_videos(tmp_path):
 
 
 class Shelf:
-    """A library and downloads on a real disk, and the command on top of them."""
+    """A library and downloads on a real disk, and the commands of the library on top of them."""
 
     def __init__(self, root, *names):
         self.root, self.home, self.release = root, root / "tv" / "Show", root / "downloads" / "R"
-        self.torrent, self.commands = [], []
+        self.torrent, self.commands, self.queue = [], [], []
         (root / "tv" / "Other").mkdir(parents=True)
         for number, name in enumerate(names):
             self.put(self.home / name, name, number)
@@ -1012,10 +1015,13 @@ class Shelf:
 
         class Sonarr:
             async def series_by_id(self, _):
-                return {"path": str(test.home), "title": "Show: the best?"}
+                return {"path": str(test.home), "title": "Show: the best?", "tvdbId": 77}
 
             async def commands(self):
                 return test.commands
+
+            async def queue(self):
+                return test.queue
 
         class Torrents:
             async def find(self, value):
@@ -1029,7 +1035,7 @@ class Shelf:
 
         self.services = SimpleNamespace(
             sonarr=Sonarr(), qbittorrent=Torrents(), media=Media((str(root / "tv"), str(root / "downloads"))),
-            config=SimpleNamespace(state_folder=str(root / "state")), jobs=Jobs(), attention=None,
+            config=SimpleNamespace(state_folder=str(root / "state")), jobs=Jobs(), attention=None, orders=Orders(str(root / "state")),
         )  # fmt: skip
 
     def put(self, path, text, number=0):
@@ -1047,43 +1053,67 @@ class Shelf:
         return {str(p.relative_to(self.home)): p.read_text().strip() for p in self.home.rglob("*") if p.is_file()}
 
     def item(self, name, season, episode, **more):
-        path = self.release / name if more.get("hash") or more.pop("loose", False) else self.home / name
-        return place_module.Place(path=str(path), season=season, episode=episode, **more)
+        return rearranging.Place(path=str(self.home / name), season=season, episode=episode, **more)
 
-    async def plan(self, *items):
-        return await place_module.place(self.services, jobs_module.Job("x"), 1, list(items), False, None)
+    def new(self, name, season, episode, **more):
+        return copying.Copy(path=str(self.release / name), season=season, episode=episode, **{"hash": "h", **more})
 
-    async def place(self, *items):
-        self.job = jobs_module.Job("x")
-        return await place_module.place(self.services, self.job, 1, list(items), True, (await self.plan(*items))["revision"])
+    async def _run(self, items, apply, revision, agreed):
+        job = jobs_module.Job("x")
+        if isinstance(items[0], copying.Copy):
+            return await copying.copy(self.services, job, 1, list(items), apply, revision, agreed)
+        return await rearranging.rearrange(self.services, job, 1, list(items), apply, revision, agreed)
 
-    async def undo(self, work):
-        return await place_module.take_back(self.services, jobs_module.Job("x"), work)
+    async def plan(self, *items, agreed=False):
+        return await self._run(items, False, None, agreed)
 
-    async def refused(self, reason, *items):
+    async def place(self, *items, agreed=False, revision=None):
+        return await self._run(items, True, revision or (await self.plan(*items, agreed=agreed))["revision"], agreed)
+
+    async def undo(self):
+        return await rearranging.take_back(self.services, jobs_module.Job("x"), 1)
+
+    async def mark(self, by_plex):
+        return await rearranging.mark(self.services, 1, by_plex)
+
+    def record(self):
+        return self.services.orders.get({"tvdbId": 77, "title": "Show"})
+
+    async def refused(self, reason, *items, **more):
         before = self.tree()
         with pytest.raises(ServiceError, match=reason) as error:
-            await self.place(*items)
+            await self.place(*items, **more)
         assert self.tree() == before
         return error.value.details
 
 
+def hidden(shelf):
+    return [p for p in shelf.home.rglob("*") if p.name.startswith(".media-agent")]
+
+
+def seen(shelf):
+    assert not hidden(shelf)
+    return shelf.tree()
+
+
 async def test_episodes_change_their_numbers_and_back(tmp_path):
     first, second = "Season 1/Show.S1E1.WEB.[RU]", "Season 1/Show.S1E2.WEB.[RU]"
-    shelf = Shelf(tmp_path, f"{first}.mkv", f"{first}.ru.ass", f"{first}.nfo", f"{first}-thumb.jpg", f"{second}.mkv", f"{second}.mka.joined")
+    shelf = Shelf(tmp_path, f"{first}.mkv", f"{first}.ru.ass", f"{first}.nfo", f"{first}-thumb.jpg", f"{second}.mkv", f"{second}.mka.joined", "Season 1/Show.S1E3.mkv")
     before = shelf.tree()
     items = [shelf.item(f"{first}.mkv", 1, 2), shelf.item(f"{second}.mkv", 1, 1)]
     shown = await shelf.plan(*items)
     assert shown["status"] == "preview" and len(shown["plan"]) == 6 and shelf.tree() == before
-    done = await shelf.place(*items)
-    assert shelf.job.details == {"work_id": done["work_id"]}
+    # What nobody has named is said aloud, and a plan marks nothing.
+    assert shown["keep_their_numbers"] == ["Show.S1E3.mkv"] and not shelf.record()["by_plex"]
+    await shelf.place(*items)
     other = {first: second, second: first}
-    assert shelf.tree() == {name.replace(old, other[old]): text for name, text in before.items() for old in other if old in name}
-    back = await shelf.undo(done["work_id"])
-    assert back["status"] == "restored" and shelf.tree() == before
-    for wrong in (done["work_id"], "../../etc"):
-        with pytest.raises(ServiceError, match="remembers no work"):
-            await shelf.undo(wrong)
+    assert shelf.tree() == {name.replace(old, other[old]): text for name, text in before.items() for old in other if old in name} | {"Season 1/Show.S1E3.mkv": "Season 1/Show.S1E3.mkv"}
+    assert shelf.record()["by_plex"]
+    back = await shelf.undo()
+    assert back["status"] == "restored" and shelf.tree() == before and back["episodes_by_plex"] is False
+    with pytest.raises(ServiceError, match="remembers no rearrangement"):
+        await shelf.undo()
+    assert not list((tmp_path / "state" / "orders").iterdir())
 
 
 async def test_a_number_is_taken_whatever_the_title_is(tmp_path):
@@ -1094,6 +1124,9 @@ async def test_a_number_is_taken_whatever_the_title_is(tmp_path):
     # A double episode holds both of its numbers.
     await shelf.refused("numbers are not free", shelf.item(five, 1, 9))
     await shelf.refused("numbers are not free", shelf.item(five, 1, 7, last_episode=8))
+    shelf.share("S01E09.mkv", "x.mkv")
+    await shelf.refused("numbers are not free", shelf.new("S01E09.mkv", 1, 9))
+    await shelf.refused("numbers are not free", shelf.new("S01E09.mkv", 1, 11), shelf.new("x.mkv", 1, 11))
     await shelf.place(shelf.item(five, 1, 6), shelf.item(six, 1, 12))
     assert {"Season 01/Show - S01E06 - Title 5.mkv", "Season 01/Show - S01E12 - Title 6.mkv"} <= set(shelf.tree())
 
@@ -1103,61 +1136,230 @@ async def test_an_episode_from_the_downloads(tmp_path):
     shelf.share("07.mkv", "A/07.mka", "B/07.mka", "070.mka", "A/07.5.mka")
     before = shelf.tree()
     # Two studios have a track of this episode, and it is not for the server to choose.
-    assert len((await shelf.refused("names are not free", shelf.item("07.mkv", 14, 7, hash="h")))["named_twice"]) == 1
-    mine = str(shelf.release / "A" / "07.mka")
-    done = await shelf.place(shelf.item("07.mkv", 14, 7, hash="h", tracks=[mine]))
-    assert {k: v for k, v in shelf.tree().items() if k not in before} == {
+    assert len((await shelf.refused("names are not free", shelf.new("07.mkv", 14, 7)))["named_twice"]) == 1
+    item = shelf.new("07.mkv", 14, 7, tracks=[str(shelf.release / "A" / "07.mka")])
+    done = await shelf.place(item)
+    assert {k: v for k, v in seen(shelf).items() if k not in before} == {
         "Season 14/Show.S14E7.mkv": "download 07.mkv", "Season 14/Show.S14E7.mka": "download A/07.mka",
     }  # fmt: skip
-    assert (shelf.release / "07.mkv").exists() and not done["notes"]
-    assert (await shelf.undo(done["work_id"]))["status"] == "restored"
-    assert shelf.tree() == before and not (shelf.home / "Season 14").exists()
-    # A copy that was changed, or that may be the only one by now, stays, and this is said.
-    for change in (lambda new: shelf.put(new, "with sound"), lambda _: (shelf.release / "07.mkv").unlink()):
-        done = await shelf.place(shelf.item("07.mkv", 14, 7, hash="h", tracks=[]))
-        new = shelf.home / "Season 14" / "Show.S14E7.mkv"
-        change(new)
-        back = await shelf.undo(done["work_id"])
-        assert back["status"] == "partly_restored" and back["kept_copies"] == [str(new)] and new.exists()
-        new.unlink()
+    assert (shelf.release / "07.mkv").exists() and not done["notes"] and "join_audio" in done["hint"]
+    # The same call again finds everything there; a different file under the number is not touched.
+    assert (await shelf.plan(item))["status"] == "no_changes"
+    (shelf.home / "Season 14/Show.S14E7.mkv").write_text("with sound")
+    await shelf.refused("numbers are not free", item)
+    # Nothing here is a rearrangement: no mark and nothing to undo.
+    assert not shelf.record()["by_plex"] and not (tmp_path / "state").exists()
+
+
+async def test_only_the_sound_of_an_episode(tmp_path):
+    shelf = Shelf(tmp_path, "Season 1/Show.S1E7.WEB.mkv")
+    shelf.share("S01E07.mkv", "RUS/S01E07.mka", "S01E08.mkv")
+    done = await shelf.place(shelf.new("S01E07.mkv", 1, 7, only_tracks=True))
+    assert len(done["copied"]) == 1 and seen(shelf)["Season 1/Show.S1E7.WEB.mka"] == "download RUS/S01E07.mka"
+    await shelf.refused("no separate tracks", shelf.new("S01E08.mkv", 1, 7, only_tracks=True))
+    await shelf.refused("has 0 videos", shelf.new("S01E07.mkv", 1, 9, only_tracks=True))
+    (shelf.home / "Season 1/Show.S1E7.WEB.mka").unlink()
+    (shelf.home / "Season 1/Show.S1E7.WEB.mkv").write_text("with sound")
+    assert "another size" in " ".join((await shelf.plan(shelf.new("S01E07.mkv", 1, 7, only_tracks=True)))["notes"])
 
 
 async def test_a_download_has_to_be_complete(tmp_path):
     shelf = Shelf(tmp_path)
     shelf.share("01.mkv", progress=0.4)
-    assert (await shelf.refused("not downloaded these files completely", shelf.item("01.mkv", 1, 1, hash="h")))["files"] == ["R/01.mkv"]
-    await shelf.refused("has no torrent", shelf.item("01.mkv", 1, 1, hash="x"))
+    assert (await shelf.refused("not downloaded these files completely", shelf.new("01.mkv", 1, 1)))["files"] == ["R/01.mkv"]
+    await shelf.refused("has no torrent", shelf.new("01.mkv", 1, 1, hash="x"))
     shelf.put(shelf.release / "02.mkv", "from an archive")
-    await shelf.refused("has no file 02.mkv", shelf.item("02.mkv", 1, 2, hash="h"))
+    await shelf.refused("has no file 02.mkv", shelf.new("02.mkv", 1, 2))
     # The torrent is there, so it is asked whether the file is complete.
-    assert (await shelf.refused("needs the hash", shelf.item("02.mkv", 1, 2, loose=True)))["hash"] == "h"
+    assert (await shelf.refused("needs the hash", shelf.new("02.mkv", 1, 2, hash=None)))["hash"] == "h"
     # Without a torrent nobody can tell, and the plan says so. The series has no folder yet.
     shelf.release = tmp_path / "downloads" / "unpacked"
     shelf.put(shelf.release / "02.mkv", "from an archive")
-    assert "nobody has checked" in (await shelf.plan(shelf.item("02.mkv", 1, 2, loose=True)))["notes"][0]
-    await shelf.place(shelf.item("02.mkv", 1, 2, loose=True))
+    assert "nobody has checked" in (await shelf.plan(shelf.new("02.mkv", 1, 2, hash=None)))["notes"][0]
+    await shelf.place(shelf.new("02.mkv", 1, 2, hash=None))
     assert shelf.tree() == {"Season 1/Show the best S01E02.mkv": "from an archive"}
 
 
 async def test_nothing_is_placed_when_something_is_not_clear(tmp_path):
     shelf = Shelf(tmp_path, "Season 1/Show.S1E1.mkv", "Season 1/Show.S1E3-E4.mkv", "Season 1/a.S1E5.mkv", "Season 1/a.S1E5.avi", "Season 1/a.S1E5.ass")
-    shelf.share("S01E03-E04.mkv")
+    shelf.share("S01E03-E04.mkv", "a.txt")
     for item, reason in (
         (shelf.item("Season 1/Show.S1E3-E4.mkv", 1, 7), "several episodes"),
-        (shelf.item("S01E03-E04.mkv", 2, 7, hash="h"), "several episodes"),
+        (shelf.new("S01E03-E04.mkv", 2, 7), "several episodes"),
         (shelf.item("Season 1/Show.S1E1.mkv", 1, 9, last_episode=8), "is before"),
-        (shelf.item("Season 1/Show.S1E1.mkv", 1, 9, tracks=[]), "file of the library"),
         (shelf.item("Season 1/a.S1E5.mkv", 1, 9), "not clear whose"),
-        (place_module.Place(path="/etc/passwd", season=1, episode=1), "no access"),
+        (shelf.new("a.txt", 1, 9), "is not a video"),
+        # Each command has files of its own.
+        (rearranging.Place(path=str(shelf.release / "S01E03-E04.mkv"), season=1, episode=9), "not a video of this series in the library"),
+        (copying.Copy(path=str(shelf.home / "Season 1/Show.S1E1.mkv"), season=1, episode=9), "already a file of the library"),
+        (rearranging.Place(path="/etc/passwd", season=1, episode=1), "no access"),
+        (copying.Copy(path="/etc/passwd", season=1, episode=1), "no access"),
     ):
         await shelf.refused(reason, item)
-    with pytest.raises(ServiceError, match="revision"):
-        await place_module.place(shelf.services, jobs_module.Job("x"), 1, [shelf.item("Season 1/Show.S1E1.mkv", 2, 1)], True, None)
+    for item in (shelf.item("Season 1/Show.S1E1.mkv", 2, 1), shelf.new("S01E03-E04.mkv", 2, 7, last_episode=8)):
+        with pytest.raises(ServiceError, match="revision"):
+            await shelf._run([item], True, None, False)
+        await shelf.refused("have changed", item, revision="0" * 16)
     # An empty folder stands in for the library when none is connected.
     empty = Media((str(tmp_path / "state"),))
     (tmp_path / "state").mkdir(exist_ok=True)
     with pytest.raises(ServiceError, match="does not see the folder"):
         empty.folder(tmp_path / "state")
+
+
+async def test_the_order_of_the_steps(tmp_path):
+    """import -> copy -> join -> Plex: nothing before its turn, and nothing after the last step."""
+    video, sound = "Season 1/S.S1E1.mkv", "Season 1/S.S1E1.mka"
+    shelf = Shelf(tmp_path, video, sound)
+    shelf.share("S01E07.mkv", "S01E07.mka")
+    waits = {"downloadId": "H", "seriesId": 1, "status": "completed", "trackedDownloadState": "importPending", "title": "R"}
+    # The import comes before the copy, whatever series Sonarr has recognised, and before Plex.
+    shelf.queue = [waits | {"seriesId": None}]
+    assert (await shelf.refused("import comes before the copy", shelf.new("S01E07.mkv", 1, 7)))["downloads"] == ["R"]
+    shelf.queue = [waits]
+    await shelf.refused("comes before rearrange_episodes", shelf.item(video, 1, 2))
+    with pytest.raises(ServiceError, match="comes before join_audio"):
+        await imports_module.join(shelf.services, jobs_module.Job("x"), 1)
+    # The person knows that nothing of it can be imported.
+    await shelf.place(shelf.new("S01E07.mkv", 1, 7), agreed=True)
+    shelf.queue = [waits | {"downloadId": "other", "seriesId": 2}, waits | {"trackedDownloadState": "downloading", "status": "downloading"}]
+    # Sound that is not joined stops the rearrangement of the whole series, not only of this file.
+    (shelf.home / sound).unlink()
+    refused = await shelf.refused("sound in separate files", shelf.item(video, 1, 2))
+    assert refused["videos_with_separate_sound"] == ["S.S1E7.mkv"]
+    shelf.queue.append(waits | {"seriesId": None, "title": "Unknown one"})
+    assert "Unknown one" in " ".join((await shelf.plan(shelf.item(video, 1, 2), agreed=True))["notes"])
+    assert "1 videos go on" in " ".join((await shelf.place(shelf.item(video, 1, 2), agreed=True))["notes"])
+    # The last step closes the door, however long ago it was.
+    for run in (
+        imports_module.join(shelf.services, jobs_module.Job("x"), 1),
+        imports_module.run_import(shelf.services, jobs_module.Job("x"), "h", 1, [], False, True, [], False),
+    ):
+        with pytest.raises(ServiceError, match="already have the order of Plex.*nothing was done") as error:
+            await run
+        assert "copy_episodes" in error.value.next_step and "undo=true" in error.value.next_step
+    # What comes later goes straight under the number of Plex, even while it waits for an import that will not be.
+    shelf.share("S01E08.mkv", "S01E08.mka")
+    shelf.queue = [waits]
+    shown = await shelf.plan(shelf.new("S01E08.mkv", 3, 1))
+    assert shown["numbers"] == "of Plex" and "join_audio is closed" in " ".join(shown["notes"])
+    await shelf.place(shelf.new("S01E08.mkv", 3, 1))
+    back = await shelf.undo()
+    assert back["status"] == "restored" and back["came_later"] == [str(shelf.home / "Season 3/S.S3E1.mkv")] and "came_later" in back["hint"]
+    shelf.queue = []
+    assert "gives it another number" in " ".join((await shelf.plan(shelf.new("S01E08.mkv", 1, 9)))["notes"])
+
+
+async def test_a_track_that_came_later_goes_back_with_its_video(tmp_path):
+    """Otherwise it would stay with the number of another episode, and its sound would be joined to that one."""
+    one, two = "Season 1/S.S1E1.mkv", "Season 1/S.S1E2.mkv"
+    shelf = Shelf(tmp_path, one, two)
+    shelf.share("S01E01.mkv", "S01E01.mka")
+    await shelf.place(shelf.item(one, 1, 2), shelf.item(two, 1, 1))
+    await shelf.place(shelf.new("S01E01.mkv", 1, 2, only_tracks=True))
+    # Also through a second rearrangement, and wherever the undo is stopped.
+    await shelf.place(shelf.item(two, 3, 1), agreed=True)
+    assert shelf.tree()["Season 3/S.S3E1.mka"] == "download S01E01.mka"
+    for step in range(1, 12):
+        with stopped_at(step), contextlib.suppress(Killed):
+            await shelf.undo()
+        if not shelf.record()["work"]:
+            break
+    assert seen(shelf) == {one: one, two: two, "Season 1/S.S1E1.mka": "download S01E01.mka"} and not shelf.record()["by_plex"]
+
+
+async def test_sound_without_a_video_is_not_taken_for_ours(tmp_path):
+    shelf = Shelf(tmp_path, "Season 1/S.S1E1.mkv", "Season 1/S.S1E2.ru.mka", "Season 1/S.S1E2.nfo")
+    shelf.share("a.mkv", "a.ru.mka")
+    for item in (shelf.item("Season 1/S.S1E1.mkv", 1, 2), shelf.new("a.mkv", 1, 2, tracks=[])):
+        assert (await shelf.refused("without a video", item, agreed=True))["files"] == [str(shelf.home / "Season 1/S.S1E2.ru.mka")]
+    # Our own track from a copy that was cut short is no stranger.
+    shutil.copy(shelf.release / "a.ru.mka", shelf.home / "Season 1/S.S1E2.ru.mka")
+    await shelf.place(shelf.new("a.mkv", 1, 2))
+    assert seen(shelf)["Season 1/S.S1E2.mkv"] == "download a.mkv"
+    # Subtitles that came beside the finished copy do not stop the same call.
+    shelf.put(shelf.home / "Season 1/S.S1E2.en.srt", "later")
+    assert (await shelf.plan(shelf.new("a.mkv", 1, 2)))["status"] == "no_changes"
+
+
+async def test_a_description_written_anew_does_not_hold_the_undo(tmp_path):
+    one, about = "Season 1/S.S1E1.mkv", "Season 1/S.S1E1.nfo"
+    for step in range(1, 9):
+        shelf = Shelf(tmp_path / str(step), one, about)
+        await shelf.place(shelf.item(one, 1, 2))
+        (shelf.home / "Season 1/S.S1E2.nfo").write_text("a new text")
+        with stopped_at(step), contextlib.suppress(Killed):
+            await shelf.undo()
+        if shelf.record()["work"]:
+            assert (await shelf.undo())["status"] == "restored"
+        assert seen(shelf) == {one: one, about: "a new text"}
+    # Deleted: there is nothing to put back, and that is said.
+    shelf = Shelf(tmp_path / "gone", one, about, "Season 1/S.S1E2.mkv", "Season 1/S.S1E2.nfo")
+    await shelf.place(shelf.item(one, 1, 2), shelf.item("Season 1/S.S1E2.mkv", 1, 3))
+    (shelf.home / "Season 1/S.S1E2.nfo").unlink()
+    back = await shelf.undo()
+    assert back["gone"] == [str(shelf.home / "Season 1/S.S1E2.nfo")] and back["status"] == "partly_restored" and "changed" not in back
+    assert set(seen(shelf)) == {one, "Season 1/S.S1E2.mkv", "Season 1/S.S1E2.nfo"} and not shelf.record()["by_plex"]
+
+
+async def test_a_long_series_in_one_folder(tmp_path):
+    shelf = Shelf(tmp_path, *(f"S.S1E{n}.{end}" for n in range(1, 301) for end in ("mkv", "nfo", "ru.srt")))
+    items = [shelf.item(f"S.S1E{n}.mkv", 1, n + 1) for n in range(1, 301)]
+    started = time.monotonic()
+    assert len((await shelf.plan(*items))["plan"]) == 900
+    # It was half a minute when the folder was read for every episode.
+    assert time.monotonic() - started < 8
+
+
+async def test_a_video_comes_back_together_with_its_sound(tmp_path):
+    """A new file has taken the old name of the video, so its sound must not go there alone."""
+    one, sound = "Season 1/S.S1E1.mkv", "Season 1/S.S1E1.ru.mka"
+    for moment in range(1, 20):
+        shelf = Shelf(tmp_path / str(moment), one, sound)
+        shown = await shelf.plan(shelf.item(one, 1, 3), agreed=True)
+        with stopped_at(moment), contextlib.suppress(Killed):
+            await shelf.place(shelf.item(one, 1, 3), agreed=True, revision=shown["revision"])
+        if len(hidden(shelf)) == 2:
+            break
+    # Also when a person has renamed the folder meanwhile.
+    (shelf.home / "Season 1").rename(shelf.home / "Season 01")
+    shelf.put(shelf.home / one, "another one", 90)
+    back = await shelf.undo()
+    assert back["status"] == "partly_restored" and len(back["changed"]) == 2 and "do not call import_files" in back["hint"]
+    assert seen(shelf) == {one: "another one", "Season 1/S.S1E3.mkv": one, "Season 1/S.S1E3.ru.mka": sound}
+
+
+async def test_a_folder_of_a_season_that_is_closed(tmp_path, monkeypatch):
+    shelf = Shelf(tmp_path, "Season 1/S.S1E1.mkv")
+
+    def walk(top, onerror=None):
+        onerror(PermissionError(13, "Permission denied", str(top)))
+        return iter(())
+
+    monkeypatch.setattr(os, "walk", walk)
+    with pytest.raises(ServiceError, match="not allowed to open"):
+        await shelf.plan(shelf.item("Season 1/S.S1E1.mkv", 1, 2))
+
+
+async def test_the_mark_of_a_series_that_a_person_has_rearranged(tmp_path):
+    shelf = Shelf(tmp_path, "Season 1/S.S1E1.mkv")
+    assert (await shelf.mark(True))["episodes_by_plex"] and shelf.record()["by_plex"]
+    with pytest.raises(ServiceError, match="order of Plex"):
+        await imports_module.join(shelf.services, jobs_module.Job("x"), 1)
+    with pytest.raises(ServiceError, match="remembers no rearrangement"):
+        await shelf.undo()
+    # A correction on top of it is undone to where it began: the mark of the person stays.
+    before = shelf.tree()
+    await shelf.place(shelf.item("Season 1/S.S1E1.mkv", 1, 2))
+    back = await shelf.undo()
+    assert back["episodes_by_plex"] is True and "stay closed" in back["hint"] and shelf.tree() == before
+    await shelf.mark(False)
+    assert not shelf.record()["by_plex"]
+    shelf.services.orders = Orders("")
+    assert not shelf.record()["by_plex"]
+    for call in (shelf.mark(True), shelf.plan(shelf.item("Season 1/S.S1E1.mkv", 1, 2))):
+        with pytest.raises(ServiceError, match="no folder to remember"):
+            await call
 
 
 class Killed(BaseException):
@@ -1166,7 +1368,7 @@ class Killed(BaseException):
 
 @contextlib.contextmanager
 def stopped_at(number, error=Killed):
-    """Stop at this change of the disk, whatever makes it: a rename, a copy, a folder, a deletion, a journal."""
+    """Stop at this change of the disk, whatever makes it: a rename, a copy, a folder, a deletion, a record."""
     count = 0
 
     def watch(real):
@@ -1180,8 +1382,9 @@ def stopped_at(number, error=Killed):
         return change
 
     with pytest.MonkeyPatch.context() as patch:
-        patch.setattr(place_module, "rename", watch(place_module.rename))
-        patch.setattr(place_module, "write", watch(place_module.write))
+        patch.setattr(orders, "rename", watch(orders.rename))
+        patch.setattr(copying, "rename", watch(copying.rename))
+        patch.setattr(orders, "write", watch(orders.write))
         patch.setattr(shutil, "copyfileobj", watch(shutil.copyfileobj))
         for name in ("mkdir", "unlink", "chmod"):
             patch.setattr(Path, name, watch(getattr(Path, name)))
@@ -1189,26 +1392,19 @@ def stopped_at(number, error=Killed):
 
 
 def a_season(root):
-    """The hardest usual case: a new episode takes the number of one that moves on, and two files look alike."""
+    """The hardest usual case: numbers go round, and two files look alike."""
     shelf = Shelf(root, *(f"Season 1/Show.S1E{n}.mkv" for n in (1, 2, 3)), "Season 1/Show.S1E2.ass")
-    shelf.share("07.mkv")
     for n in (1, 2):
         os.utime(shelf.home / f"Season 1/Show.S1E{n}.mkv", (5, 5))
-    old = [shelf.item(f"Season 1/Show.S1E{n}.mkv", 1 + n // 3, to) for n, to in ((1, 3), (2, 1), (3, 1))]
-    return shelf, [shelf.item("07.mkv", 1, 2, hash="h"), *old]
-
-
-def seen(shelf):
-    assert not [p for p in shelf.home.rglob("*") if p.name.startswith(".media-agent")]
-    return shelf.tree()
+    return shelf, [shelf.item(f"Season 1/Show.S1E{n}.mkv", 1 + n // 3, to) for n, to in ((1, 2), (2, 1), (3, 1))]
 
 
 async def test_everything_comes_back_wherever_the_server_stops(tmp_path):
     shelf, items = a_season(tmp_path / "whole")
     before = shelf.tree()
-    done = await shelf.place(*items)
+    await shelf.place(*items)
     after = seen(shelf)
-    assert len(after) == 5 and set(before.values()) < set(after.values())
+    assert len(after) == 4 and set(before.values()) == set(after.values()) and before != after
     steps, finished = 0, False
     while not finished:
         steps += 1
@@ -1216,94 +1412,128 @@ async def test_everything_comes_back_wherever_the_server_stops(tmp_path):
         shown = await shelf.plan(*items)
         with stopped_at(steps):
             try:
-                done = await place_module.place(shelf.services, jobs_module.Job("x"), 1, items, True, shown["revision"])
+                await shelf.place(*items, revision=shown["revision"])
                 finished = True
             except Killed:
                 pass
-        known = place_module.works(place_module.folder(shelf.services))
-        if finished or not known:
-            assert seen(shelf) == (after if finished else before)
+        if not shelf.record()["work"]:
+            assert seen(shelf) == before
             continue
-        try:
-            # The next call either sees that all was done or stops and names the work.
-            await shelf.plan(shelf.item("Season 1/Show.S1E1.mkv", 9, 9))
-            assert seen(shelf) == after
-        except ServiceError as error:
-            assert "cut short" in error.reason or seen(shelf) == after, (steps, error.reason)
-        back = await shelf.undo(known[0]["work_id"])
-        assert back["status"] == "restored" and seen(shelf) == before, (steps, back)
-    assert steps > 12
+        cut = await gate.look(shelf.services)
+        if cut:
+            # No work of any kind goes on, and every one of them says what to do.
+            for run in (
+                shelf.plan(shelf.item("Season 1/Show.S1E1.mkv", 9, 9)), shelf.mark(True),
+                imports_module.join(shelf.services, jobs_module.Job("x"), 1),
+            ):  # fmt: skip
+                with pytest.raises(ServiceError, match="cut short"):
+                    await run
+            assert not shelf.record()["by_plex"]
+        else:
+            # Only the last line was missing.
+            assert seen(shelf) == after and shelf.record()["by_plex"]
+        back = await shelf.undo()
+        assert back["status"] == "restored" and seen(shelf) == before and not shelf.record()["by_plex"], (steps, back)
+    assert steps > 10
     # The same for the undo, which is repeated after the stop.
     steps, finished = 0, False
     while not finished:
         steps += 1
         shelf, items = a_season(tmp_path / f"undo{steps}")
-        done = await shelf.place(*items)
+        await shelf.place(*items)
         with stopped_at(steps):
             try:
-                await shelf.undo(done["work_id"])
+                await shelf.undo()
                 finished = True
             except Killed:
                 pass
-        if place_module.works(place_module.folder(shelf.services)):
-            if place_module.unfinished(place_module.folder(shelf.services)):
-                await_error = "cut short"
-                with pytest.raises(ServiceError, match=await_error):
-                    await shelf.plan(shelf.item("Season 1/Show.S1E1.mkv", 9, 9))
-            else:
-                assert seen(shelf) == after
-            back = await shelf.undo(done["work_id"])
-            assert back["status"] == "restored", (steps, back)
-        assert seen(shelf) == before, steps
-    assert steps > 12
+        if shelf.record()["work"]:
+            assert (await shelf.undo())["status"] == "restored", steps
+        assert seen(shelf) == before and not shelf.record()["by_plex"], steps
+    assert steps > 8
 
 
 async def test_a_failure_changes_nothing_in_the_end(tmp_path):
     """A full disk instead of a stop: the command itself puts everything back, and a failed undo leaves the work done."""
-    full = OSError(28, "No space left on device")
-    for step in range(1, 30):
+    full, reached = OSError(28, "No space left on device"), set()
+    for step in range(1, 25):
         shelf, items = a_season(tmp_path / f"work{step}")
         before, shown = shelf.tree(), await shelf.plan(*items)
         with stopped_at(step, full):
             try:
-                done = await place_module.place(shelf.services, jobs_module.Job("x"), 1, items, True, shown["revision"])
+                await shelf.place(*items, revision=shown["revision"])
             except ServiceError as error:
-                assert ("back in its old place" in error.reason or "nothing was done" in error.reason) and seen(shelf) == before, (step, error.reason, error.details)
+                assert "back in its old place" in error.reason or "nothing was done" in error.reason, (step, error.reason, error.details)
+                assert seen(shelf) == before and not shelf.record()["by_plex"] and not shelf.record()["work"], step
                 continue
-        after = seen(shelf)
-        assert set(before.values()) < set(after.values()) and (await shelf.undo(done["work_id"]))["status"] == "restored"
-        assert seen(shelf) == before
-    for step in range(1, 30):
+        reached.add("done")
+        assert seen(shelf) != before and (await shelf.undo())["status"] == "restored" and seen(shelf) == before
+    for step in range(1, 25):
         shelf, items = a_season(tmp_path / f"undo{step}")
         before = shelf.tree()
-        done = await shelf.place(*items)
+        await shelf.place(*items)
         after = seen(shelf)
-        with stopped_at(step, full):
-            try:
-                await shelf.undo(done["work_id"])
-            except (ServiceError, OSError):
-                pass
-        if place_module.works(place_module.folder(shelf.services)):
-            if not [p for p in shelf.home.rglob("*") if p.name.startswith(".media-agent")]:
+        with stopped_at(step, full), contextlib.suppress(ServiceError, OSError):
+            await shelf.undo()
+        if shelf.record()["work"]:
+            if not hidden(shelf):
                 assert shelf.tree() in (after, before), step
-            assert (await shelf.undo(done["work_id"]))["status"] == "restored"
+            assert (await shelf.undo())["status"] == "restored"
         assert seen(shelf) == before, step
+    assert reached
+
+
+async def test_a_copy_that_was_cut_short(tmp_path):
+    """The library never shows a part of a file, and the same call again brings the rest."""
+
+    def fresh(root):
+        shelf = Shelf(root, "Season 1/S.S1E1.mkv")
+        shelf.share("07.mkv", "07.mka", "08.mkv")
+        return shelf, [shelf.new("07.mkv", 14, 7), shelf.new("08.mkv", 1, 8)]
+
+    shelf, items = fresh(tmp_path / "whole")
+    before = shelf.tree()
+    await shelf.place(*items)
+    after = seen(shelf)
+    assert len(after) == 4
+    downloads = {p: p.read_bytes() for p in shelf.release.rglob("*") if p.is_file()}
+    for error in (Killed, OSError(28, "No space left on device")):
+        steps, finished = 0, False
+        # A failure at the rights of a file is no failure, so there the end tells nothing.
+        while not finished if error is Killed else steps < 25:
+            steps += 1
+            shelf, items = fresh(tmp_path / f"{error if error is Killed else 'full'}{steps}".replace("<", "").replace(">", ""))
+            shown = await shelf.plan(*items)
+            with stopped_at(steps, error):
+                try:
+                    await shelf.place(*items, revision=shown["revision"])
+                    finished = True
+                except Killed:
+                    pass
+                except ServiceError as failure:
+                    assert "library is as it was" in failure.reason and seen(shelf) == before, (steps, failure.reason)
+            visible_now = {k: v for k, v in shelf.tree().items() if ".media-agent" not in k}
+            assert visible_now.items() <= after.items(), steps
+            if (await shelf.plan(*items))["status"] == "preview":
+                await shelf.place(*items)
+                assert seen(shelf) == after, steps
+        assert steps > 8 and {p.name: x for p, x in downloads.items()} == {p.name: p.read_bytes() for p in shelf.release.rglob("*") if p.is_file()}
 
 
 async def test_a_file_changed_in_the_middle_does_not_hold_the_others(tmp_path):
     shelf, items = a_season(tmp_path)
     before, shown = shelf.tree(), await shelf.plan(*items)
-    real, count = place_module.first_step, []
+    real, count = orders.first_step, []
 
     def step(move):
         count.append(move)
-        if len(count) == 5:
+        if len(count) == 4:
             shelf.put(shelf.home / "Season 1" / "Show.S1E3.mkv", "with sound", 55)
         real(move)
 
     with pytest.MonkeyPatch.context() as patch, pytest.raises(ServiceError, match="Not every file") as error:
-        patch.setattr(place_module, "first_step", step)
-        await place_module.place(shelf.services, jobs_module.Job("x"), 1, items, True, shown["revision"])
+        patch.setattr(orders, "first_step", step)
+        await shelf.place(*items, revision=shown["revision"])
     assert "Show.S1E3.mkv" in error.value.details["changed"][0]
     assert seen(shelf) == before | {"Season 1/Show.S1E3.mkv": "with sound"}
     # Nothing is left to undo, and new work is taken.
@@ -1325,6 +1555,15 @@ def test_numbers_in_names():
     }  # fmt: skip
 
 
+def test_sound_that_the_script_would_join(tmp_path):
+    shelf = Shelf(
+        tmp_path, "Season 1/a.S1E1.mkv", "Season 1/a.S1E1.ru.mka", "Season 1/a.S1E1.part2.mkv", "Season 1/a.S1E1.part2.ac3",
+        "Season 1/a.S1E2.mkv", "Season 1/a.S1E2.mka.joined", "Season 1/a.S1E2.ass", "Season 1/a.S1E20.mka", "@eaDir/b.mkv", "@eaDir/b.mka",
+    )  # fmt: skip
+    found = separate_sound(shelf.home)
+    assert {p.name: tracks for p, tracks in found.items()} == {"a.S1E1.mkv": ["a.S1E1.ru.mka"], "a.S1E1.part2.mkv": ["a.S1E1.part2.ac3"]}
+
+
 async def test_what_the_plan_says_aloud(tmp_path):
     one, two = "Season 1/a.S1E1.720p.mkv", "Season 1/a.S1E1.1080p.mkv"
     shelf = Shelf(tmp_path, one, two, "Season 1/a.S1E2.mkv", "Season 1/a.S1E2.HDTV.ass", "Season 1/a.S1E1.nfo", "Season 1/a - 1x07.mkv", "Season 2/a.S2E1.mkv", "Season 1/a.S2E9.mkv")
@@ -1336,9 +1575,9 @@ async def test_what_the_plan_says_aloud(tmp_path):
     assert (await shelf.plan(shelf.item("Season 1/a.S1E2.mkv", 2, 5)))["plan"][0]["to"].endswith("Season 2/a.S2E5.mkv")
     same = str(shelf.home) + "//" + one
     with pytest.raises(ServiceError, match="named twice"):
-        await shelf.plan(shelf.item(one, 1, 8), place_module.Place(path=same, season=1, episode=9))
+        await shelf.plan(shelf.item(one, 1, 8), rearranging.Place(path=same, season=1, episode=9))
     shelf.share("A/01.mkv", "B/01.mkv", "Sound/01.mka")
-    assert len((await shelf.refused("not clear whether", shelf.item("A/01.mkv", 3, 1, hash="h")))["possible"]) == 1
+    assert len((await shelf.refused("not clear whether", shelf.new("A/01.mkv", 3, 1)))["possible"]) == 1
 
 
 async def test_a_name_that_only_looks_double(tmp_path):
@@ -1346,59 +1585,82 @@ async def test_a_name_that_only_looks_double(tmp_path):
     shown = await shelf.plan(shelf.item("Season 1/S01E12-13 Reasons.mkv", 1, 14, last_episode=14))
     assert shown["plan"][0]["to"].endswith("/S01E14 Reasons.mkv") and "S01E01+E02.mkv" in shown["notes"][0]
     await shelf.refused("for certain", shelf.item("Season 1/S01E01+E02.mkv", 1, 5))
+    # "S01E05-2" is one episode, "S01E01-2" would be two.
+    shelf = Shelf(tmp_path / "two", "Season 1/S01E05-2.mkv")
+    await shelf.refused("read as another number", shelf.item("Season 1/S01E05-2.mkv", 1, 1))
 
 
 async def test_files_of_inner_folders_go_along(tmp_path):
     shelf = Shelf(tmp_path, "Season 1/S.S1E1.mkv", "Season 1/S.S1E2.mkv", "Season 1/Subs/S.S1E1.srt", "Season 1/Subs/S.S1E2.srt", "Season 1/Extra/S.S1E1.mkv", "Season 1/Extra/S.S1E1.srt")
     before = shelf.tree()
-    done = await shelf.place(shelf.item("Season 1/S.S1E1.mkv", 1, 9), shelf.item("Season 1/S.S1E2.mkv", 2, 1), shelf.item("Season 1/Extra/S.S1E1.mkv", 1, 8))
+    await shelf.place(shelf.item("Season 1/S.S1E1.mkv", 1, 9), shelf.item("Season 1/S.S1E2.mkv", 2, 1), shelf.item("Season 1/Extra/S.S1E1.mkv", 1, 8))
     after = shelf.tree()
     assert after["Season 1/Subs/S.S1E9.srt"] == "Season 1/Subs/S.S1E1.srt" and after["Season 2/Subs/S.S2E1.srt"] == "Season 1/Subs/S.S1E2.srt"
     assert after["Season 1/Extra/S.S1E8.srt"] == "Season 1/Extra/S.S1E1.srt" and len(after) == 6
-    assert (await shelf.undo(done["work_id"]))["status"] == "restored" and shelf.tree() == before
+    assert (await shelf.undo())["status"] == "restored" and shelf.tree() == before
     assert not (shelf.home / "Season 2").exists()
 
 
 async def test_only_one_works_in_the_library(tmp_path, monkeypatch):
     shelf = Shelf(tmp_path, "Season 1/S.S1E1.mkv")
-    item = shelf.item("Season 1/S.S1E1.mkv", 1, 2)
+    shelf.share("07.mkv")
+    item, new = shelf.item("Season 1/S.S1E1.mkv", 1, 2), shelf.new("07.mkv", 1, 7)
     fresh = shelf.home / "Season 1" / ".join-audio.17.tmp"
     fresh.write_text("the script is at work")
-    await shelf.refused("sound is being joined", item)
+    every = (
+        lambda: shelf.plan(item), lambda: shelf.plan(new), lambda: shelf.mark(True),
+        lambda: imports_module.join(shelf.services, jobs_module.Job("x"), 1),
+        lambda: imports_module.run_import(shelf.services, jobs_module.Job("x"), "h", 1, [], False, True, [], False),
+    )  # fmt: skip
+    for call in every:
+        with pytest.raises(ServiceError, match="sound is being joined.*nothing was done"):
+            await call()
     # What a stopped script has left does not hold anything.
     os.utime(fresh, (5, 5))
     assert (await shelf.plan(item))["status"] == "preview"
     # Sonarr: an import waits for the end of the script, what is done or only waits does not matter.
-    monkeypatch.setattr(place_module, "PATIENCE", 1)
+    monkeypatch.setattr(gate, "PATIENCE", 1)
     shelf.commands = [{"name": "ManualImport", "status": "completed"}, {"name": "RssSync", "status": "started"}]
     assert (await shelf.plan(item))["status"] == "preview"
     shelf.commands.append({"name": "ManualImport", "status": "started"})
-    await shelf.refused("ManualImport", item)
+    for call in every:
+        with pytest.raises(ServiceError, match="ManualImport.*nothing was done"):
+            await call()
     shelf.commands = []
-    # An import that begins during a long copy: the renames do not start, and the copy goes away.
-    shelf.share("07.mkv")
-    before, real = shelf.tree(), place_module.first_step
+    # An import that begins during a long copy: the copy gets no name and goes away.
+    before, real = shelf.tree(), copying.copy_one
 
     def step(move):
         real(move)
         shelf.commands = [{"name": "ProcessMonitoredDownloads", "status": "started"}]
 
-    both = [item, shelf.item("07.mkv", 1, 1, hash="h")]
-    shown = await shelf.plan(*both)
-    monkeypatch.setattr(place_module, "first_step", step)
-    with pytest.raises(ServiceError, match="ProcessMonitoredDownloads.*back in its old place"):
-        await place_module.place(shelf.services, jobs_module.Job("x"), 1, both, True, shown["revision"])
-    monkeypatch.setattr(place_module, "first_step", real)
-    shelf.commands = []
-    assert shelf.tree() == before
-    gate = asyncio.Event()
-    for kind, call in (("import_files", shelf.plan(item)), ("place_files", imports_module.join(shelf.services, jobs_module.Job("x"), 1))):
-        job, _ = shelf.services.jobs.start(kind, lambda _: gate.wait(), kind)
-        with pytest.raises(ServiceError, match="nothing was done"):
-            await call
-        gate.set()
-        await shelf.services.jobs.wait(job, 5)
-        gate.clear()
+    shown = await shelf.plan(new)
+    monkeypatch.setattr(copying, "copy_one", step)
+    with pytest.raises(ServiceError, match="ProcessMonitoredDownloads.*library is as it was"):
+        await shelf.place(new, revision=shown["revision"])
+    assert seen(shelf) == before
+
+
+async def test_works_of_the_library_do_not_start_together():
+    jobs, gate_open = Jobs(), asyncio.Event()
+
+    async def work(_):
+        await gate_open.wait()
+
+    first, _ = jobs.start("copy_episodes", work, 1, "a")
+    # The same call again waits for the same work, anything else is refused, also for another series.
+    assert jobs.start("copy_episodes", work, 1, "a") == (first, False)
+    for kind in jobs_module.LIBRARY_WORKS:
+        with pytest.raises(ServiceError, match="copy_episodes is working in the library now") as error:
+            jobs.start(kind, work, 2, "b")
+        assert error.value.details["job_id"] == first.id and first.shown
+    # Reading goes on.
+    other, created = jobs.start("series_overview", work)
+    assert created
+    gate_open.set()
+    await jobs.wait(first, 5)
+    await jobs.wait(other, 5)
+    assert jobs.start("join_audio", work, 2)[1]
 
 
 def cut_short(shelf, items, moment):
@@ -1407,7 +1669,7 @@ def cut_short(shelf, items, moment):
     async def run():
         shown = await shelf.plan(*items)
         with stopped_at(moment), contextlib.suppress(Killed):
-            await place_module.place(shelf.services, jobs_module.Job("x"), 1, items, True, shown["revision"])
+            await shelf.place(*items, revision=shown["revision"])
 
     return run()
 
@@ -1417,73 +1679,40 @@ async def test_a_hidden_file_that_cannot_return_does_not_hold_the_others(tmp_pat
     for moment in range(1, 20):
         shelf = Shelf(tmp_path / str(moment), *(f"Season 1/S.S1E{n}.mkv" for n in (1, 2, 3)))
         await cut_short(shelf, [shelf.item(f"Season 1/S.S1E{n}.mkv", 1, n + 1) for n in (1, 2, 3)], moment)
-        if len([p for p in shelf.home.rglob("*") if p.name.startswith(".media-agent")]) == 3:
+        if len(hidden(shelf)) == 3:
             break
     shelf.put(shelf.home / "Season 1/S.S1E1.mkv", "a new download", 90)
-    [work] = await place_module.look(shelf.services)
-    assert work["work_id"] in shelf.services.attention
-    back = await shelf.undo(work["work_id"])
+    assert await gate.look(shelf.services) == ["Show: the best?"] and "undo=true" in shelf.services.attention
+    back = await shelf.undo()
     # The other two are home. The first one can get neither of its names, so it is named, and the work is not forgotten.
     assert back["status"] == "partly_restored" and len(back["hidden"]) == 1 and "S.S1E1" in back["hidden"][0]
     assert shelf.tree()["Season 1/S.S1E2.mkv"] == "Season 1/S.S1E2.mkv" and shelf.tree()["Season 1/S.S1E3.mkv"] == "Season 1/S.S1E3.mkv"
     (shelf.home / "Season 1/S.S1E1.mkv").unlink()
-    assert (await shelf.undo(work["work_id"]))["status"] == "restored" and shelf.services.attention is None
+    assert (await shelf.undo())["status"] == "restored" and shelf.services.attention is None
     assert seen(shelf)["Season 1/S.S1E1.mkv"] == "Season 1/S.S1E1.mkv"
 
 
-async def test_a_full_disk_does_not_keep_files_hidden(tmp_path, monkeypatch):
-    """Not a single byte can be written any more, the journal included."""
-    shelf, items = a_season(tmp_path)
-    before = shelf.tree()
-    shown = await shelf.plan(*items)
-    real, full = place_module.write, OSError(28, "No space left on device")
-
-    def write(path, record):
-        if record["moves"][0].get("copy_time"):
-            raise full
-        real(path, record)
-
-    monkeypatch.setattr(place_module, "write", write)
-    with pytest.raises(ServiceError, match="back in its old place"):
-        await place_module.place(shelf.services, jobs_module.Job("x"), 1, items, True, shown["revision"])
-    assert seen(shelf) == before
-
-
-async def test_a_copy_that_a_later_work_has_moved(tmp_path):
-    shelf = Shelf(tmp_path, "Season 1/S.S1E1.mkv")
-    shelf.share("07.mkv")
-    first = await shelf.place(shelf.item("07.mkv", 14, 7, hash="h"))
-    second = await shelf.place(shelf.item("Season 14/S.S14E7.mkv", 14, 8))
-    with pytest.raises(ServiceError, match="nothing was changed") as error:
-        await shelf.undo(first["work_id"])
-    assert error.value.details["later_works"] == [second["work_id"]] and "Season 14/S.S14E8.mkv" in shelf.tree()
-    # Deleted by a person: there is nothing to put back, and that is said.
-    (shelf.home / "Season 14/S.S14E8.mkv").unlink()
-    with pytest.raises(ServiceError, match="nothing was changed"):
-        await shelf.undo(second["work_id"])
-
-
-async def test_the_order_of_works_in_undo(tmp_path):
-    """First the episodes make room, then a new one comes: the usual two steps."""
-    shelf = Shelf(tmp_path, *(f"Season 1/S.S1E{n}.mkv" for n in (1, 2)))
+async def test_two_rearrangements_are_undone_as_one(tmp_path):
+    """The way back leads to the order of Sonarr, however many corrections there were."""
+    names = {n: f"Season 1/S.S1E{n}.mkv" for n in (1, 2, 3, 5, 9)}
+    shelf = Shelf(tmp_path, names[1], names[2], names[3])
     shelf.share("07.mkv")
     before = shelf.tree()
-    room = await shelf.place(shelf.item("Season 1/S.S1E1.mkv", 1, 2), shelf.item("Season 1/S.S1E2.mkv", 1, 3))
-    copy = await shelf.place(shelf.item("07.mkv", 1, 1, hash="h"))
-    with pytest.raises(ServiceError, match="nothing was changed") as error:
-        await shelf.undo(room["work_id"])
-    assert error.value.details["later_works"] == [copy["work_id"]] and "later works first" in error.value.next_step
-    # The person has deleted the copy: an earlier work has nothing to do with that.
-    (shelf.home / "Season 1/S.S1E1.mkv").unlink()
-    back = await shelf.undo(copy["work_id"])
-    assert back["status"] == "partly_restored" and "not there any more" in back["changed"][0]
-    assert (await shelf.undo(room["work_id"]))["status"] == "restored" and shelf.tree() == before
-    # Something has changed for good: the way out is named, with the old numbers.
-    done = await shelf.place(shelf.item("Season 1/S.S1E1.mkv", 1, 8), shelf.item("Season 1/S.S1E2.mkv", 1, 9))
-    shelf.put(shelf.home / "Season 1/S.S1E8.mkv", "with sound", 70)
-    with pytest.raises(ServiceError, match="nothing was changed") as error:
-        await shelf.undo(done["work_id"])
-    assert "new plan" in error.value.next_step and len(error.value.details["names"]) == 2
+    await shelf.place(shelf.item(names[1], 1, 5), shelf.item(names[2], 1, 1))
+    # It came later and has the old number of another file.
+    await shelf.place(shelf.new("07.mkv", 1, 2))
+    await shelf.place(shelf.item(names[5], 2, 1), shelf.item(names[3], 1, 9), shelf.item(names[2], 1, 7))
+    assert len(shelf.record()["work"]["moves"]) == 3
+    # A failed correction leaves the mark and the way back as they were.
+    again = [shelf.item(names[9], 1, 3)]
+    shown = await shelf.plan(*again)
+    with stopped_at(4, OSError(5, "Input/output error")), pytest.raises(ServiceError, match="back in its old place"):
+        await shelf.place(*again, revision=shown["revision"])
+    assert shelf.record()["by_plex"] and len(shelf.record()["work"]["moves"]) == 3
+    back = await shelf.undo()
+    later = "Season 1/S.S1E7.mkv"
+    assert back["came_later"] == [str(shelf.home / later)] and seen(shelf) == before | {later: "download 07.mkv"}
+    assert not shelf.record()["by_plex"]
 
 
 async def test_the_way_back_waits_for_the_library(tmp_path):
@@ -1491,19 +1720,18 @@ async def test_the_way_back_waits_for_the_library(tmp_path):
         shelf = Shelf(tmp_path / str(moment), *(f"Season 1/S.S1E{n}.mkv" for n in (1, 2, 3)))
         before = shelf.tree()
         await cut_short(shelf, [shelf.item(f"Season 1/S.S1E{n}.mkv", 1, n + 1) for n in (1, 2, 3)], moment)
-        if len([p for p in shelf.home.rglob("*") if p.name.startswith(".media-agent")]) == 2:
+        if len(hidden(shelf)) == 2:
             break
-    [work] = place_module.works(place_module.folder(shelf.services))
     library, away = shelf.root / "tv", shelf.root / "away"
     # The disk is not mounted: an empty folder stands there.
     library.rename(away)
     library.mkdir()
     with pytest.raises(ServiceError, match="does not see the folder"):
-        await shelf.undo(work["work_id"])
+        await shelf.undo()
     # The disk is there, the folder of the series is not.
     (library / "Other").mkdir()
     with pytest.raises(ServiceError, match="does not see the folder of the series"):
-        await shelf.undo(work["work_id"])
+        await shelf.undo()
     (library / "Other").rmdir()
     library.rmdir()
     away.rename(library)
@@ -1511,50 +1739,26 @@ async def test_the_way_back_waits_for_the_library(tmp_path):
     fresh = shelf.home / "Season 1" / ".join-audio.1.tmp"
     fresh.write_text("x")
     with pytest.raises(ServiceError, match="being joined"):
-        await shelf.undo(work["work_id"])
+        await shelf.undo()
     fresh.unlink()
-    gate = asyncio.Event()
-    job, _ = shelf.services.jobs.start("import_files", lambda _: gate.wait(), "x")
-    with pytest.raises(ServiceError, match="import_files is working"):
-        await shelf.undo(work["work_id"])
-    gate.set()
-    await shelf.services.jobs.wait(job, 5)
-    assert (await shelf.undo(work["work_id"]))["status"] == "restored" and seen(shelf) == before
+    assert (await shelf.undo())["status"] == "restored" and seen(shelf) == before
 
 
 async def test_a_track_that_is_switched_off(tmp_path):
     shelf = Shelf(tmp_path, "Season 1/S.S1E1.mkv")
     shelf.share("07.mkv", "A/07.mka", "B/07.ac3")
     shelf.torrent[1] = File("R/A/07.mka", 60, False, 0)
-    shown = await shelf.plan(shelf.item("07.mkv", 2, 7, hash="h"))
-    assert [Path(m["to"]).suffix for m in shown["plan"]] == [".mkv", ".ac3"] and "R/A/07.mka" in shown["notes"][0]
+    shown = await shelf.plan(shelf.new("07.mkv", 2, 7))
+    assert sorted(Path(m["to"]).suffix for m in shown["plan"]) == [".ac3", ".mkv"] and "R/A/07.mka" in shown["notes"][0]
     shelf.torrent[2] = File("R/B/07.ac3", 60, True, 0.5)
-    assert "tracks" in (await no_step(shelf, shelf.item("07.mkv", 2, 7, hash="h")))
-
-
-async def no_step(shelf, item):
     with pytest.raises(ServiceError, match="completely") as error:
-        await shelf.plan(item)
-    return error.value.next_step
-
-
-async def test_a_hidden_copy_may_be_the_only_one(tmp_path):
-    for moment in range(1, 30):
-        shelf = Shelf(tmp_path / str(moment), "Season 1/S.S1E1.mkv")
-        shelf.share("07.mkv")
-        await cut_short(shelf, [shelf.item("07.mkv", 1, 2, hash="h")], moment)
-        hidden = [p for p in shelf.home.rglob("*") if p.name.startswith(".media-agent")]
-        record = place_module.read(next(place_module.folder(shelf.services).glob("*.json"))) if hidden else {}
-        if hidden and "copy_time" in record["moves"][0]:
-            break
-    (shelf.release / "07.mkv").unlink()
-    back = await shelf.undo(record["work_id"])
-    assert back["kept_copies"] == [str(shelf.home / "Season 1/S.S1E2.mkv")] and "Season 1/S.S1E2.mkv" in seen(shelf)
+        await shelf.plan(shelf.new("07.mkv", 2, 7))
+    assert "tracks" in error.value.next_step
 
 
 async def test_a_failure_that_hides_files_is_told_at_once(tmp_path, monkeypatch):
     shelf, items = a_season(tmp_path)
-    shown, calls, real = await shelf.plan(*items), [], place_module.rename
+    before, shown, calls, real = shelf.tree(), await shelf.plan(*items), [], orders.rename
 
     def broken(old, new):
         calls.append(new)
@@ -1562,27 +1766,41 @@ async def test_a_failure_that_hides_files_is_told_at_once(tmp_path, monkeypatch)
             raise OSError(5, "Input/output error")
         real(old, new)
 
-    monkeypatch.setattr(place_module, "rename", broken)
+    monkeypatch.setattr(orders, "rename", broken)
     with pytest.raises(ServiceError, match="Not every file") as error:
-        await place_module.place(shelf.services, jobs_module.Job("x"), 1, items, True, shown["revision"])
-    assert error.value.details["work_id"] in shelf.services.attention and "Show.S1E" in error.value.details["hidden"][0]
-    monkeypatch.setattr(place_module, "rename", real)
-    assert (await shelf.undo(error.value.details["work_id"]))["status"] == "restored" and shelf.services.attention is None
+        await shelf.place(*items, revision=shown["revision"])
+    assert "undo=true" in shelf.services.attention and "Show.S1E" in error.value.details["hidden"][0]
+    monkeypatch.setattr(orders, "rename", real)
+    assert (await shelf.undo())["status"] == "restored" and shelf.services.attention is None and seen(shelf) == before
 
 
-async def test_a_journal_that_cannot_be_read_stops_everything(tmp_path):
+def test_a_folder_that_is_closed(monkeypatch):
+    def refuse(*_, **__):
+        raise PermissionError(13, "Permission denied")
+
+    media = Media(("/tv",))
+    monkeypatch.setattr(Path, "stat", refuse)
+    monkeypatch.setattr(Path, "is_dir", refuse)
+    for call in (lambda: media.check("/tv/a.mkv"), lambda: media.folder(Path("/tv"))):
+        with pytest.raises(ServiceError, match="not allowed to open") as error:
+            call()
+        assert "FILES_USER" in error.value.next_step
+
+
+async def test_a_record_that_cannot_be_read_stops_everything(tmp_path):
     shelf = Shelf(tmp_path, "Season 1/S.S1E1.mkv")
-    places = place_module.folder(shelf.services)
-    places.mkdir(parents=True)
-    (places / "0123abcd.json").write_text("{")
-    await shelf.refused("cannot read the journal", shelf.item("Season 1/S.S1E1.mkv", 1, 2))
-    # At the start of the server this is told and stops nothing.
-    assert await place_module.look(shelf.services, strict=False) == [] and "cannot be read" in shelf.services.attention
+    path = shelf.services.orders.path(77)
+    path.parent.mkdir(parents=True)
+    path.write_text("{")
+    await shelf.refused("cannot read what it remembers", shelf.item("Season 1/S.S1E1.mkv", 1, 2))
+    # At the start of the server this is told and stops nothing, and commands that only read go on.
+    assert await gate.look(shelf.services, strict=False) == [] and "cannot be read" in shelf.services.attention
+    assert not (await gate.remembered(shelf.services, {"tvdbId": 77, "title": "S"}))["by_plex"] and await gate.by_plex(shelf.services) == []
 
 
 @pytest.mark.parametrize("seed", range(int(os.environ.get("RANDOM_FROM", 0)), int(os.environ.get("RANDOM_TO", 150))))
 async def test_random_works_and_stops(tmp_path, seed):
-    """Any library, any order, a stop anywhere: the contents are where the plan says, and the way back brings them home."""
+    """Any library, any order, one or two works, a stop anywhere: the contents are where the plan says, and the way back brings them home."""
     dice = random.Random(seed)
     # The first one tells how many digits the library writes.
     numbers_now = [1, *dice.sample(range(2, 30), dice.randint(1, 8))]
@@ -1591,68 +1809,75 @@ async def test_random_works_and_stops(tmp_path, seed):
     if dice.random() < 0.4:
         for name in names:
             os.utime(shelf.home / name, (5, 5))
-    shelf.share("a.mkv", "b.mkv")
-    moving = dice.sample(numbers_now, dice.randint(1, len(numbers_now)))
-    copies = ["a.mkv", "b.mkv"][: dice.randint(0, 2)]
-    free = [(1, n) for n in range(1, 35) if n not in set(numbers_now) - set(moving)] + [(s, n) for s in (2, 14) for n in range(1, 4)]
-    targets = dice.sample(free, len(moving) + len(copies))
-    wanted = {}
-    items = []
-    for source, (season, number) in zip([*moving, *copies], targets, strict=True):
-        inside = isinstance(source, int)
-        name = f"Season 1/S.S1E{source}.mkv" if inside else source
-        items.append(shelf.item(name, season, number, **({} if inside else {"hash": "h"})))
-        for old in [n for n in names if inside and n.startswith(f"Season 1/S.S1E{source}.")] or [name]:
-            tail = old.removeprefix(f"Season 1/S.S1E{source}") if inside else ".mkv"
-            wanted[f"Season {season}/S.S{season}E{number}{tail}"] = old if inside else f"download {source}"
     before = shelf.tree()
-    after = {n: x for n, x in before.items() if not any(n.startswith(f"Season 1/S.S1E{m}.") for m in moving)} | wanted
+
+    def shuffled():
+        """Some of the videos that are there now, their new places, and what the library has to be afterwards."""
+        now = shelf.tree()
+        videos = sorted(n for n in now if n.endswith(".mkv"))
+        moving = dice.sample(videos, dice.randint(1, len(videos)))
+        taken = {(int(m[1]), int(m[2])) for v in videos if v not in moving and (m := re.search(r"S(\d+)E(\d+)", v))}
+        free = [place for place in [(1, n) for n in range(1, 35)] + [(s, n) for s in (2, 14) for n in range(1, 4)] if place not in taken]
+        after, items = dict(now), []
+        for video, (season, number) in zip(moving, dice.sample(free, len(moving)), strict=True):
+            items.append(shelf.item(video, season, number))
+            for old in [n for n in now if n.startswith(video.removesuffix("mkv"))]:
+                after.pop(old, None) if after.get(old) == now[old] else None
+        for item in items:
+            video = str(Path(item.path).relative_to(shelf.home))
+            for old in [n for n in now if n.startswith(video.removesuffix("mkv"))]:
+                after[f"Season {item.season}/S.S{item.season}E{item.episode}{old.removeprefix(video.removesuffix('.mkv'))}"] = now[old]
+        return items, after
+
+    if dice.random() < 0.4:
+        items, after = shuffled()
+        if (await shelf.plan(*items))["status"] == "preview":
+            await shelf.place(*items)
+            assert seen(shelf) == after
+    items, after = shuffled()
+    middle, marked = shelf.tree(), shelf.record()["by_plex"]
     if (await shelf.plan(*items))["status"] == "no_changes":
         return
-    downloads = {p: p.read_bytes() for p in shelf.release.rglob("*") if p.is_file()}
     if seed % 3 == 0:
-        done = await shelf.place(*items)
-        assert seen(shelf) == after
-        work = done["work_id"]
+        await shelf.place(*items)
+        assert seen(shelf) == after and shelf.record()["by_plex"]
         with stopped_at(dice.randint(1, 25)), contextlib.suppress(Killed):
-            await shelf.undo(work)
+            await shelf.undo()
     else:
         await cut_short(shelf, items, dice.randint(1, 40))
-        work = next((w["work_id"] for w in place_module.works(place_module.folder(shelf.services))), None)
-    for _ in range(3):
-        if not place_module.works(place_module.folder(shelf.services)):
-            break
-        with stopped_at(dice.randint(1, 25)), contextlib.suppress(Killed):
-            await shelf.undo(work)
-    if place_module.works(place_module.folder(shelf.services)):
-        assert (await shelf.undo(work))["status"] == "restored"
-    assert seen(shelf) == before and downloads == {p: p.read_bytes() for p in shelf.release.rglob("*") if p.is_file()}
+        if await gate.look(shelf.services):
+            for _ in range(2):
+                with stopped_at(dice.randint(1, 25)), contextlib.suppress(Killed):
+                    if await gate.look(shelf.services):
+                        await shelf.undo()
+            if await gate.look(shelf.services):
+                await shelf.undo()
+            # A work that was cut short leads back only to where it began, with the mark and the way back of the one before.
+            assert seen(shelf) == middle and shelf.record()["by_plex"] == marked
+    if shelf.record()["work"]:
+        assert (await shelf.undo())["status"] == "restored"
+    assert seen(shelf) == before and not shelf.record()["by_plex"]
 
 
 async def test_undo_changes_everything_or_nothing(tmp_path):
-    shelf = Shelf(tmp_path, *(f"Season 1/Show.S1E{n}.mkv" for n in (1, 2, 5)))
-    names = {n: f"Season 1/Show.S1E{n}.mkv" for n in (1, 2, 5, 7, 9)}
-    swap = await shelf.place(shelf.item(names[1], 1, 2), shelf.item(names[2], 1, 1))
-    later = await shelf.place(shelf.item(names[2], 1, 7))
-    now = shelf.tree()
-    with pytest.raises(ServiceError, match="nothing was changed") as error:
-        await shelf.undo(swap["work_id"])
-    assert shelf.tree() == now and "not the same file" in error.value.details["changed"][0]
-    # In the right order both go back.
-    await shelf.undo(later["work_id"])
-    assert (await shelf.undo(swap["work_id"]))["status"] == "restored" and shelf.tree()[names[1]] == names[1]
+    names = {n: f"Season 1/Show.S1E{n}.mkv" for n in (1, 2, 5, 9)}
+    shelf = Shelf(tmp_path, names[1], names[2], names[5])
     # Something has taken the old name meanwhile: the file stays where it is seen.
-    work = await shelf.place(shelf.item(names[5], 1, 9))
+    await shelf.place(shelf.item(names[1], 1, 2), shelf.item(names[2], 1, 1), shelf.item(names[5], 1, 9))
     shelf.put(shelf.home / names[5], "a new one", 77)
     now = shelf.tree()
     with pytest.raises(ServiceError, match="nothing was changed") as error:
-        await shelf.undo(work["work_id"])
+        await shelf.undo()
     assert shelf.tree() == now and error.value.details["names_taken"] == [str(shelf.home / names[5])]
-    # Another file with the same name and size is not taken for ours.
+    # Another file with the same name and size is not taken for ours, and the old numbers are named.
     (shelf.home / names[5]).unlink()
+    (shelf.home / names[9]).unlink()
     shelf.put(shelf.home / names[9], names[5], 99)
-    with pytest.raises(ServiceError, match="nothing was changed"):
-        await shelf.undo(work["work_id"])
+    now = shelf.tree()
+    with pytest.raises(ServiceError, match="nothing was changed") as error:
+        await shelf.undo()
+    assert shelf.tree() == now and len(error.value.details["names"]) == 3 and "mark_plex_order" in error.value.next_step
+    assert shelf.record()["by_plex"]
 
 
 async def test_names_are_like_in_the_library(tmp_path):
@@ -1661,6 +1886,7 @@ async def test_names_are_like_in_the_library(tmp_path):
         return [str(Path(m["to"]).relative_to(shelf.home)) for m in (await shelf.plan(shelf.item(item, season, episode)))["plan"]]
 
     ten = "Season 01/Show - S01E10 - Ten.mkv"
+    assert await new("Season 1/S1E27.mkv", item="Season 1/S1E27.mkv", season=1, episode=5) == ["Season 1/S1E5.mkv"]
     assert await new("Season 01/Show - S01E01 - One.mkv", ten, item=ten, season=2, episode=5) == ["Season 02/Show - S02E05 - Ten.mkv"]
     assert await new(ten, item=ten, season=1, episode=5) == ["Season 01/Show - S01E05 - Ten.mkv"]
     assert await new("Season 1/S1E1.mkv", "Movie 2019/Film.mkv", item="Season 1/S1E1.mkv", season=2, episode=2) == ["Season 2/S2E2.mkv"]
@@ -1672,6 +1898,81 @@ async def test_names_are_like_in_the_library(tmp_path):
     assert sorted(await new(*names, item="S01E01.mkv", season=1, episode=3)) == ["S01E03.ass", "S01E03.mkv"]
 
 
+async def test_the_table_of_an_order(tmp_path):
+    """Plex, Sonarr, the disk and the release side by side, before the rearrangement and after it."""
+    shelf = Shelf(tmp_path, *(f"Season 1/S.S1E{n}.mkv" for n in (1, 2, 4, 9)), "Season 1/x.mkv")
+    episodes = [{"id": n, "seasonNumber": 1, "episodeNumber": n, "title": t} for n, t in ((1, "One"), (2, "Two"), (3, "Three"), (4, "Fore"))]
+
+    async def every(*_):
+        return episodes
+
+    async def history(_):
+        return [
+            {"eventType": "downloadFolderImported", "date": date, "episodeId": n, "data": {"droppedPath": f"/d/R/{name}.mkv"}}
+            for date, n, name in (("2", 1, "Show S01E05"), ("1", 1, "Show S01E77"), ("1", 4, "Show 1x08"), ("1", 3, "no number"))
+        ]
+
+    shelf.services.sonarr.episodes, shelf.services.sonarr.series_history = every, history
+    plex = {1: {1: "Two", 2: "One", 3: "Three", 4: "Four", 9: "Extra"}}
+    rows, about = await order_module.compare(shelf.services, 1, plex, True)
+    assert rows[1, 1] == {"sonarr": "S1E2", "file": "S1E2", "release": None}
+    assert rows[1, 2] == {"sonarr": "S1E1", "file": "S1E1", "release": "S1E5"}
+    assert rows[1, 3] == {"sonarr": "S1E3", "file": None, "release": "no number"}
+    # The number says nothing about an episode that Sonarr does not have.
+    assert rows[1, 9] == {"sonarr": None, "file": None, "release": None}
+    assert about["without_a_pair"] == ["S1E4 Fore, in the release S1E8"] and about["files_without_a_pair"] == "S.S1E4.mkv; S.S1E9.mkv; x.mkv"
+    assert about["files_sonarr_did_not_import"] == "S1: 2" and about["episodes_by_plex"] is False
+    await shelf.place(shelf.item("Season 1/S.S1E1.mkv", 1, 2), shelf.item("Season 1/S.S1E2.mkv", 1, 1))
+    rows, about = await order_module.compare(shelf.services, 1, plex, True)
+    assert rows[1, 1] == {"sonarr": "S1E2", "file": "S1E1", "release": None} and rows[1, 9]["file"] == "S1E9"
+    assert about["episodes_by_plex"] and about["files_without_a_pair"] == "x.mkv"
+    # A file of several episodes is one file, and what Sonarr has imported may have been replaced by another one.
+    await shelf.undo()
+    (shelf.home / "Season 1/S.S1E1.mkv").rename(shelf.home / "Season 1/S.S1E1-E2.mkv")
+    (shelf.home / "Season 1/S.S1E2.mkv").unlink()
+    deleted = {"eventType": "episodeFileDeleted", "date": "3", "episodeId": 1, "data": {"reason": "MissingFromDisk"}}
+    records = [*await history(1), deleted]
+
+    async def longer(_):
+        return records
+
+    shelf.services.sonarr.series_history = longer
+    rows, about = await order_module.compare(shelf.services, 1, plex, True)
+    assert rows[1, 1]["file"] == rows[1, 2]["file"] == "S1E1-2" and about["files_sonarr_did_not_import"] == "S1: 1-2"
+    # Without the disk the rest is still there, and the gap is said aloud.
+    shelf.services.media = Media(())
+    rows, about = await order_module.compare(shelf.services, 1, plex, False)
+    assert rows[1, 2]["release"] == "S1E5" and "TV_FOLDER" in about["problem"] and about["files_without_a_pair"] is None
+
+
+async def test_the_report_of_joined_sound_is_read_from_the_disk(tmp_path):
+    shelf = Shelf(tmp_path, "Season 1/S.S1E1.mkv", "Season 1/S.S1E1.mka", "Season 7/S.S7E8.mkv", "Season 7/S.S7E8.mka", "Season 1/S.S1E3.vob", "Season 1/S.S1E3.mka")
+    sonarr = shelf.services.sonarr
+
+    def answer(value):
+        async def call(*_):
+            return value
+
+        return call
+
+    async def script(*_):
+        for name in ("Season 1/S.S1E1.mka", "Season 7/S.S7E8.mka"):
+            (shelf.home / name).unlink()
+
+    # The script has taken the request, so the tag is gone. Sonarr does not know S7E8.
+    file = {"id": 5, "size": 60, "path": str(shelf.home / "Season 1/S.S1E1.mkv"), "mediaInfo": {"audioLanguages": "rus/eng"}}
+    notification = {"implementation": "CustomScript", "fields": [{"name": "path", "value": "/config/join-audio.sh"}]}
+    for name, value in {
+        "notifications": [notification], "episode_files": [file], "episodes": [], "tags": [], "add_tag": {"id": 1, "label": "x"},
+        "send_command": {"id": 1, "status": "completed"},
+    }.items():  # fmt: skip
+        setattr(sonarr, name, answer(value))
+    sonarr.test_notification = script
+    found = await imports_module.join(shelf.services, jobs_module.Job("x"), 1)
+    assert found["joined"] == [{"episode": "S01E01", "audio_languages": "rus/eng"}, {"episode": "S07E08", "audio_languages": None}]
+    assert found["still_separate"] == [{"episode": "S01E03", "tracks": ["S.S1E3.mka"]}] and "still_separate" in found["hint"]
+
+
 def test_a_name_is_never_written_over(tmp_path):
     for name in ("a", "b"):
         (tmp_path / name).write_text(name)
@@ -1681,23 +1982,17 @@ def test_a_name_is_never_written_over(tmp_path):
     assert {p.name: p.read_text() for p in tmp_path.iterdir()} == {"b": "b", "c": "a"}
 
 
-async def test_a_sample_is_from_the_middle(monkeypatch):
+async def test_a_sample_is_from_the_middle(monkeypatch, tmp_path):
     drawn = []
 
     async def page(files, moments):
         drawn.append(([f["label"] for f in files], moments))
         return b"jpeg", []
 
-    async def episodes(*_):
-        return [{"id": n, "episodeNumber": n, "episodeFileId": n} for n in range(1, 26)]
-
-    async def episode_files(_):
-        return [{"id": n, "path": f"/tv/{n}.mkv"} for n in range(25, 0, -1)]
-
     monkeypatch.setattr(frames, "page", page)
-    services = SimpleNamespace(
-        sonarr=SimpleNamespace(episodes=episodes, episode_files=episode_files), media=SimpleNamespace(check=lambda _: None)
-    )
+    # The season is read from the disk: Sonarr may not know some of its episodes.
+    shelf = Shelf(tmp_path, *(f"Season 2/S.S2E{n}.mkv" for n in range(1, 26)), "Season 1/S.S1E1.mkv", "Season 2/film.mkv")
+    services = shelf.services
 
     async def ask(**options):
         asked = {"start": 0, "end": 120, "step": 3, "offset": 0, "sample": None} | options
@@ -1705,12 +2000,16 @@ async def test_a_sample_is_from_the_middle(monkeypatch):
 
     found = await ask(sample=2)
     assert [labels for labels, _ in drawn] == [["S2E12"], ["S2E13"]] and len(drawn[0][1]) == 41 and "next_offset" in found
-    assert found["next_offset"] is None and found["files_total"] == 25
+    assert found["next_offset"] is None and found["files_total"] == 25 and found["without_a_number_in_the_name"] == [str(shelf.home / "Season 2/film.mkv")]
     assert found["pictures"][0]["lines"][0] == "S2E12: 0:00 0:03 0:06 0:09 0:12 0:15" and len(found["pictures"][0]["lines"]) == 7
     drawn.clear()
     found = await ask(start=26, end=41)
     assert [len(labels) for labels, _ in drawn] == [7, 7, 7, 4] and drawn[0][0][:2] == ["S2E1", "S2E2"]
-    assert found["paths"]["S2E25"] == "/tv/25.mkv" and found["pictures"][3]["lines"][3] == "S2E25: 0:26 0:29 0:32 0:35 0:38 0:41"
+    assert found["paths"]["S2E25"] == str(shelf.home / "Season 2/S.S2E25.mkv") and found["pictures"][3]["lines"][3] == "S2E25: 0:26 0:29 0:32 0:35 0:38 0:41"
+    # A library whose names have no numbers of this kind: the paths are given, so the way goes on.
+    with pytest.raises(ServiceError, match="season 5") as error:
+        await titles(services, jobs_module.Job("x"), 1, 5, None, None, 0, 120, 3, 0, None)
+    assert error.value.details["files"] == [str(shelf.home / "Season 2/film.mkv")]
     for wrong in ({"end": 126}, {"start": 5, "end": 4}):
         with pytest.raises(ServiceError, match="1 to 42"):
             await ask(**wrong)

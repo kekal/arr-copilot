@@ -18,6 +18,9 @@ MAX_WAIT = 39.0
 MAX_FINISHED = 20
 MAX_AGE = 2 * 60 * 60
 
+# They change files of the library, so only one of them is at work, whatever series it is for. See gate.py.
+LIBRARY_WORKS = ("import_files", "copy_episodes", "join_audio", "rearrange_episodes", "mark_plex_order")
+
 Reporter = Callable[[float, str], Awaitable[None]]
 
 
@@ -83,8 +86,10 @@ class Job:
                 return f"Read {c.get('read', 0)} of {plural(c.get('total', 0), 'season')} on Plex"
             case "reading_frames":
                 return f"Frames of {c.get('read', 0)} of {plural(c.get('total', 0), 'file')} are ready"
-            case "placing":
-                return f"{c.get('read', 0)} of {plural(c.get('total', 0), 'file')} placed"
+            case "copying":
+                return f"{c.get('read', 0)} of {plural(c.get('total', 0), 'file')} copied"
+            case "rearranging":
+                return "The files are getting their new numbers"
             case "regrab_search":
                 return f"The result is out of date, searching again, elapsed: {passed}"
             case "importing":
@@ -119,7 +124,10 @@ class Jobs:
     def start(
         self, kind: str, work: Callable[[Job], Awaitable[Any]], key: Any = None, arguments: Any = None
     ) -> tuple[Job, bool]:
-        """Start the work, or return the same job if it is already running. The same job with other arguments is refused."""
+        """Start the work, or return the same job if it is already running. The same job with other arguments is refused.
+
+        A work in the library is refused while any other one is running.
+        """
         self._purge()
         if key is not None:
             for job in self._jobs.values():
@@ -133,6 +141,15 @@ class Jobs:
                             job_id=job.id,
                         )
                     return job, False
+        if kind in LIBRARY_WORKS and (other := self.running(*LIBRARY_WORKS)):
+            # Its number is given away here.
+            other.shown = True
+            raise ServiceError(
+                "Server",
+                f"{other.kind} is working in the library now, and works there never run together, {kind} was not started",
+                "Wait for its end through job_status, look at its result, then repeat this command if it is still needed",
+                job_id=other.id,
+            )
         job = Job(kind, key, arguments)
         self._jobs[job.id] = job
         # A task of its own: closing the client connection does not cancel it.
@@ -190,7 +207,8 @@ class Jobs:
                 "Server",
                 "The job is not found: it ended long ago or the server was restarted",
                 "A search: start it again. Any other command may have been carried out: first look at downloads, "
-                "pending_imports or series_overview. For place_files repeat the call: it tells if a work was cut short",
+                "pending_imports or series_overview, which also tells about a rearrangement that was cut short. For copy_episodes "
+                "repeat the call with apply=false: it leaves out what is already there",
             )
         return job
 

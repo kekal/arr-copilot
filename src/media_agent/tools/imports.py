@@ -3,19 +3,21 @@
 import asyncio
 import time
 from collections.abc import Iterable
-from pathlib import PurePosixPath
+from pathlib import Path, PurePosixPath
 from typing import Annotated, Any
 
 from mcp.server.mcpserver import Context, MCPServer
 from mcp_types import CallToolResult, ToolAnnotations
 from pydantic import BaseModel, Field
 
-from .. import facts, instructions
+from .. import facts, gate, instructions
 from ..cards import card, cards
 from ..clients.qbittorrent import File
 from ..errors import ServiceError
+from ..gate import is_waiting, same_download
 from ..jobs import Job
-from ..pending import WAITING, state, table
+from ..library import numbers, separate_sound
+from ..pending import state, table
 from ..rows import season_and_episodes
 from ..selection import belongs
 from ..services import Services
@@ -30,8 +32,6 @@ IMPORT_TIMEOUT = 2 * 60 * 60
 SCRIPT = "join-audio.sh"
 JOIN_TIMEOUT = 2 * 60 * 60
 RESCAN_SECONDS = 120
-# The script takes every request it finds, so two series at once would get the answers of each other.
-_joining = asyncio.Lock()
 
 DownloadId = Annotated[str, Field(min_length=1, description="download_id from pending_imports")]
 
@@ -105,23 +105,22 @@ def register(mcp: MCPServer, services: Services) -> None:
 
     @tool("join_audio", ToolAnnotations(read_only_hint=False, destructive_hint=False, idempotent_hint=True))
     async def join_audio(
-        ctx: Context, series_id: Annotated[int, Field(description="Id of the series from series_overview")]
+        ctx: Context,
+        series_id: Annotated[int, Field(description="Id of the series from series_overview")],
+        nothing_to_import: Annotated[
+            bool,
+            Field(description="Only after a refusal because a download waits for an import, when Sonarr can import nothing more of it"),
+        ] = False,
     ) -> CallToolResult:
-        return await services.run(ctx, "join_audio", lambda job: join(services, job, series_id), key=series_id)
+        return await services.run(
+            ctx, "join_audio", lambda job: join(services, job, series_id, nothing_to_import), series_id, nothing_to_import
+        )
 
     @tool("remove_from_queue", ToolAnnotations(read_only_hint=False, destructive_hint=False, idempotent_hint=True))
     async def remove_from_queue(
         ctx: Context, download_ids: Annotated[list[str], Field(min_length=1)]
     ) -> CallToolResult:
         return await services.run(ctx, "remove_from_queue", lambda job: remove(services, download_ids))
-
-
-def same_download(record: dict, download_id: str) -> bool:
-    return (record.get("downloadId") or "").upper() == download_id.upper()
-
-
-def is_waiting(record: dict) -> bool:
-    return record.get("status") == "completed" and record.get("trackedDownloadState") in WAITING
 
 
 def reasons(records: Iterable[dict]) -> list[str]:
@@ -198,6 +197,7 @@ async def pending_one(
         page = (await facts.comment_pages(services, [download_id])).get(download_id)
     result: dict[str, Any] = {
         "download_id": download_id.upper(),
+        "attention": services.attention,
         "title": records[0].get("title") if records else None,
         "page": page,
         "reasons": reasons(records)[:10],
@@ -242,6 +242,11 @@ async def pending_one(
         season = next((e["seasonNumber"] for e in episodes if e["id"] in grabbed_ids), season)
     shown = [e for e in episodes if e["seasonNumber"] == season]
     result["series"] = {"series_id": series_id, "season": season, "card": card(series, episodes, wanted)}
+    if (await gate.remembered(services, series))["by_plex"]:
+        result["order"] = (
+            "The episodes of this series in the library have the numbers of Plex: import_files is closed for it, what is new goes "
+            "through copy_episodes, and has_file and library of Sonarr do not tell what is inside. See plex_order with series_id"
+        )
     result["episodes"] = [facts.episode_fact(e) for e in shown]
     result["library"] = [facts.library_file(f, episodes) for f in files if f.get("seasonNumber") == season]
     # Compared with the whole series: a match in another season shows that the guess is wrong.
@@ -332,7 +337,9 @@ async def track_plan(services: Services, files: list[File], paths: list[str], in
         hints.append("The import of extra files is off in Sonarr, the tracks stayed only in the folder of the release")
     elif left:
         hints.append(
-            "The rest do not fit the imported videos by name or extension and stayed in the folder of the release"
+            "The rest do not fit the imported videos by name or extension and stayed in the folder of the release. A track whose name "
+            "begins with the name of its video can be put beside it: copy_episodes with only_tracks=true and only the missing tracks "
+            "named in tracks, then join_audio. About others tell the person"
         )
     return {
         "for_library": [t.name for t in copied],
@@ -380,8 +387,9 @@ async def run_import(
     doubts_settled: bool,
 ) -> dict:
     """Everything is decided before the first file is sent. What is not clear is refused with the names of the files."""
-    not_while_placing(services)
     sonarr = services.sonarr
+    series = await sonarr.series_by_id(series_id)
+    gate.before_plex(await gate.enter(services, series), "import_files")
     download_id = download_id.upper()
     offered = {i["path"]: i for i in await sonarr.manual_import(download_id)}
     if not offered:
@@ -419,7 +427,6 @@ async def run_import(
             "Look at the progress in downloads with hash and import them later",
             paths=partial,
         )
-    await sonarr.series_by_id(series_id)
     every = await sonarr.episodes(series_id)
     episodes = {e["id"]: e for e in await check_episodes(services, series_id, wanted)}
     library = {f["id"]: f for f in await sonarr.episode_files(series_id)}
@@ -431,7 +438,8 @@ async def run_import(
         raise ServiceError(
             "Server",
             "some files of the release are undecided, nothing was imported",
-            "Add them to items, or ask the person and pass the rejected ones in skip_paths",
+            "Add them to items, or ask the person and pass the rejected ones in skip_paths. An episode that TheTVDB does not have goes to "
+            "skip_paths too, after the import copy_episodes brings it to the library",
             undecided=sorted(undecided),
         )
 
@@ -607,24 +615,28 @@ async def send_import(services: Services, files: list[dict]) -> str:
     return command["queued"]
 
 
-def not_while_placing(services: Services) -> None:
-    if other := services.jobs.running("place_files"):
-        raise ServiceError(
-            "Server", "place_files is renaming files of the library now, nothing was done", "Repeat after its end, see job_status",
-            job_id=other.id,
-        )  # fmt: skip
+def sound_apart(services: Services, home: Path) -> dict[Path, list[str]] | None:
+    """Videos with separate sound on the disk; None when the server does not see the library."""
+    try:
+        services.media.folder(home.parent)
+        return separate_sound(home)
+    except ServiceError:
+        return None
 
 
-async def join(services: Services, job: Job, series_id: int) -> dict:
-    not_while_placing(services)
-    async with _joining:
-        return await join_series(services, job, series_id)
+def name_on_disk(video: Path) -> str:
+    found = numbers(video.stem)
+    return (f"S{found.season:02d}E{found.first:02d}" + (f"-E{found.last:02d}" if found.last > found.first else "")) if found else video.name
 
 
-async def join_series(services: Services, job: Job, series_id: int) -> dict:
+async def join(services: Services, job: Job, series_id: int, nothing_to_import: bool = False) -> dict:
     """Ask the script inside the container of Sonarr to join the tracks: only it has the files and ffmpeg."""
     sonarr = services.sonarr
     series = await sonarr.series_by_id(series_id)
+    gate.before_plex(await gate.enter(services, series), "join_audio")
+    if not nothing_to_import:
+        await gate.nothing_waits(services, series_id, "join_audio")
+    home = Path(series["path"])
     script = next(
         (
             n
@@ -641,6 +653,7 @@ async def join_series(services: Services, job: Job, series_id: int) -> dict:
             "The person sets it up once: the section about sound in separate files in README.md of this server",
         )
     before = {f["id"]: f.get("size") for f in await sonarr.episode_files(series_id)}
+    apart = await asyncio.to_thread(sound_apart, services, home)
     label = f"join-audio-{series_id}"
     # Left from a run that was cut short.
     for tag in [t for t in await sonarr.tags() if t["label"] == label]:
@@ -676,25 +689,45 @@ async def join_series(services: Services, job: Job, series_id: int) -> dict:
     read = busy or command["status"] == "completed"
     files, episodes = await asyncio.gather(sonarr.episode_files(series_id), sonarr.episodes(series_id))
     changed = {f["id"]: f for f in files if f["id"] in before and f.get("size") != before[f["id"]]}
-    return {
-        "series": series["title"],
-        "joined": [
-            {
-                "episode": episode_number(e),
-                "audio_languages": (changed[e["episodeFileId"]].get("mediaInfo") or {}).get("audioLanguages"),
-            }
+
+    def languages(file: dict | None) -> str | None:
+        return ((file or {}).get("mediaInfo") or {}).get("audioLanguages")
+
+    left = await asyncio.to_thread(sound_apart, services, home) if apart is not None else None
+    if left is None:
+        joined = [
+            {"episode": episode_number(e), "audio_languages": languages(changed[e["episodeFileId"]])}
             for e in episodes
             if e.get("episodeFileId") in changed
-        ],
+        ]
+    else:
+        # The disk knows also the episodes that Sonarr does not, those from copy_episodes.
+        known = {f.get("path"): f for f in files}
+        joined = [
+            {"episode": name_on_disk(video), "audio_languages": languages(known.get(str(video)))}
+            for video in sorted(apart or {})
+            if video not in left
+        ]
+    return {
+        "series": series["title"],
+        "joined": joined,
+        "still_separate": [{"episode": name_on_disk(video), "tracks": tracks} for video, tracks in sorted((left or {}).items())],
         "problem": problem,
-        "hint": "The script has ended, but Sonarr could not read the files again, so the list may be incomplete. The cause is in "
+        "hint": ("The script has ended and the list is complete, but Sonarr has not read the files again yet, so audio_languages may be old")
+        + (". still_separate were not joined, tell the person" if left else "")
+        if left is not None and (busy or not read)
+        else "The script has ended, but Sonarr could not read the files again, so the list may be incomplete. The cause is in "
         "the log: logs with source=sonarr. The person can press Refresh & Scan of the series in Sonarr"
         if not read
         else "The script has ended, but Sonarr is still busy and has not read the files again, so the list may be incomplete. "
         "Look at audio_languages in series_overview in a few minutes, do not start the command again"
         if busy
         else None
-        if changed or problem
+        if problem
+        else "still_separate were not joined: the script leaves such files as they are. Tell the person"
+        if left
+        else None
+        if joined
         else "No video of this series has a separate sound track beside it that could be joined",
     }
 

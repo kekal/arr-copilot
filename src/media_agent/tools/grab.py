@@ -7,7 +7,7 @@ from mcp.server.mcpserver import Context, MCPServer
 from mcp_types import CallToolResult, ToolAnnotations
 from pydantic import Field
 
-from .. import instructions
+from .. import gate, instructions
 from ..cards import card, cards
 from ..compact import human_size, human_time
 from ..errors import ServiceError
@@ -73,8 +73,8 @@ def register(mcp: MCPServer, services: Services) -> None:
         with_category: Annotated[
             bool,
             Field(
-                description="Leave true, as usual. False only when the person wants the release apart from the library: it goes "
-                "to qBittorrent without a category, and Sonarr neither sees nor imports it"
+                description="Leave true, as usual. False in two cases: the series has episodes_by_plex, or the person wants the release "
+                "apart from the library. It then goes to qBittorrent without a category, and Sonarr neither sees nor imports it"
             ),
         ] = True,
     ) -> CallToolResult:
@@ -155,6 +155,15 @@ async def grab(
 ) -> dict:
     found = get_search(services, job_id)
     release = found.pick(release_id)
+    if with_category:
+        series = await services.sonarr.series_by_id(found.series_id)
+        if (await gate.remembered(services, series))["by_plex"]:
+            raise ServiceError(
+                "Server",
+                f"the episodes of {series['title']} have the order of Plex, and with the category of Sonarr it would import this release "
+                "by itself under its own numbers, over other episodes. Nothing was downloaded",
+                "Repeat with with_category=false. When the download has ended, copy_episodes puts it into the library under its number of Plex",
+            )
     if only_files:
         await check_files(services, release, only_files)
     # Sonarr itself always sets its category, so without one its releases go straight to qBittorrent too.
