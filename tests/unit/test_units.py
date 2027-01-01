@@ -180,6 +180,9 @@ def test_card_of_a_series():
     }  # fmt: skip
     assert card(series, episodes, wanted, now + timedelta(minutes=30))["Aired"] == "S1E5, 20.12.2026"
     # Gaps that Sonarr does not want are not mentioned.
+    # By the numbers of Plex the gaps of Sonarr are made up, the rest of the row stays.
+    marked = card(series, episodes, wanted, now, by_plex=True)
+    assert marked == card(series, episodes, wanted, now) | {"Missing": "not known, the files have the numbers of Plex"}
     plain = card({**series, "title": "Series (2026)"}, episodes, [], now)
     assert plain["Series"] == "Series (2026)" and plain["Missing"] == "nothing"
     undated = {"seasonNumber": 2, "episodeNumber": 9, "hasFile": True}
@@ -1343,7 +1346,7 @@ async def test_a_folder_of_a_season_that_is_closed(tmp_path, monkeypatch):
 
 async def test_the_mark_of_a_series_that_a_person_has_rearranged(tmp_path):
     shelf = Shelf(tmp_path, "Season 1/S.S1E1.mkv")
-    assert (await shelf.mark(True))["episodes_by_plex"] and shelf.record()["by_plex"]
+    assert (await shelf.mark(True))["episodes_by_plex"] and shelf.record()["by_plex"] and shelf.services.orders.by_plex() == {77}
     with pytest.raises(ServiceError, match="order of Plex"):
         await imports_module.join(shelf.services, jobs_module.Job("x"), 1)
     with pytest.raises(ServiceError, match="remembers no rearrangement"):
@@ -1795,6 +1798,7 @@ async def test_a_record_that_cannot_be_read_stops_everything(tmp_path):
     await shelf.refused("cannot read what it remembers", shelf.item("Season 1/S.S1E1.mkv", 1, 2))
     # At the start of the server this is told and stops nothing, and commands that only read go on.
     assert await gate.look(shelf.services, strict=False) == [] and "cannot be read" in shelf.services.attention
+    assert shelf.services.orders.by_plex() == set()
     assert not (await gate.remembered(shelf.services, {"tvdbId": 77, "title": "S"}))["by_plex"] and await gate.by_plex(shelf.services) == []
 
 
@@ -2030,7 +2034,7 @@ async def test_similar_series_do_not_wait_for_the_internet(monkeypatch):
             return answer
 
     for mode, reason in (("slow", "did not answer in time"), ("down", "is unavailable")):
-        found = await search_module.overview(SimpleNamespace(sonarr=Fake()), "Dark", None, None)
+        found = await search_module.overview(SimpleNamespace(sonarr=Fake(), orders=Orders("")), "Dark", None, None)
         assert [s["series_id"] for s in found["similar_in_library"]] == [7] and reason in found["hint"]
 
 

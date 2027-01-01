@@ -282,7 +282,7 @@ async def overview(
     by_plex = (await gate.remembered(services, series))["by_plex"]
     result = {
         "series_id": series["id"],
-        "card": card(series, every, missing),
+        "card": card(series, every, missing, by_plex=by_plex),
         "episodes_by_plex": by_plex,
         "order": "The files have the numbers of Plex, so what Sonarr says about episodes, files and gaps of this series is not reliable: "
         "take plex_order with series_id. import_files and join_audio are closed, what is new goes through copy_episodes"

@@ -40,6 +40,13 @@ class Orders:
             return []
         return [record for path in sorted(self._folder.glob("*.json")) if (record := read(path))]
 
+    def by_plex(self) -> set[int]:
+        """Ids of TheTVDB of the series with the order of Plex. A memory that cannot be read is told about by gate.look."""
+        try:
+            return {record["tvdb_id"] for record in self.every() if record["by_plex"]}
+        except ServiceError:
+            return set()
+
     def put(self, record: dict) -> None:
         path = self.path(record["tvdb_id"])
         if record["by_plex"] or record["work"]:

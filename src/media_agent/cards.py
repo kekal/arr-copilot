@@ -6,6 +6,8 @@ from datetime import UTC, datetime, timedelta
 from .services import Services
 
 PARALLEL = 6
+# Sonarr compares the numbers of the files with those of TheTVDB, so for such a series its gaps are made up.
+NOT_COUNTED = "not known, the files have the numbers of Plex"
 
 
 def ranges(numbers: list[int]) -> str:
@@ -43,7 +45,7 @@ def by_season(episodes: list[dict]) -> str:
     return "; ".join(f"S{season}: {ranges(numbers)}" for season, numbers in sorted(seasons.items()))
 
 
-def card(series: dict, episodes: list[dict], wanted: list[dict], now: datetime | None = None) -> dict[str, str]:
+def card(series: dict, episodes: list[dict], wanted: list[dict], now: datetime | None = None, by_plex: bool = False) -> dict[str, str]:
     """`wanted` is the section Wanted of Sonarr: only Sonarr decides what is missing, nothing is worked out here."""
     now = now or datetime.now(UTC)
     # Sonarr does not know the date of some episodes, but the one with a file has certainly come out.
@@ -53,7 +55,7 @@ def card(series: dict, episodes: list[dict], wanted: list[dict], now: datetime |
         "Series": title if not year or title.endswith(f"({year})") else f"{title} ({year})",
         "Have": newest([e for e in episodes if e.get("hasFile")]) or "nothing",
         "Aired": newest(aired) or "nothing",
-        "Missing": by_season([e for e in wanted if e["seriesId"] == series["id"]]) or "nothing",
+        "Missing": NOT_COUNTED if by_plex else by_season([e for e in wanted if e["seriesId"] == series["id"]]) or "nothing",
     }
 
 
@@ -62,11 +64,12 @@ async def cards(services: Services, library: list[dict], wanted: list[dict] | No
     if not library:
         return []
     missing = await services.sonarr.wanted() if wanted is None else wanted
+    marked = await asyncio.to_thread(services.orders.by_plex)
     gate = asyncio.Semaphore(PARALLEL)
 
     async def one(series: dict) -> dict:
         async with gate:
             episodes = await services.sonarr.episodes(series["id"])
-            return {"series_id": series["id"], "card": card(series, episodes, missing)}
+            return {"series_id": series["id"], "card": card(series, episodes, missing, by_plex=series.get("tvdbId") in marked)}
 
     return list(await asyncio.gather(*(one(series) for series in library)))

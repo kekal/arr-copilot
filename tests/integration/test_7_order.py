@@ -105,7 +105,10 @@ async def test_from_the_downloads_to_the_order_of_plex(agent, stand, dark):
     await stand.restart("media-agent")
     overview = await agent.call("series_overview", series_id=dark)
     assert overview["episodes_by_plex"] is True and "copy_episodes" in overview["order"]
-    assert "Dark" in (await agent.call("series_overview"))["episodes_by_plex"]
+    library = await agent.call("series_overview")
+    row = next(s["card"] for s in library["library"] if s["series_id"] == dark)
+    assert "Dark" in library["episodes_by_plex"] and row["Missing"] == overview["card"]["Missing"]
+    assert row["Missing"].startswith("not known")
     assert "order of Plex" in (await agent.fail("join_audio", series_id=dark))["error"]
     refused = await agent.fail("import_files", download_id=torrent, series_id=dark, items=[{"path": video, "episode_ids": [1]}])
     assert "order of Plex" in refused["error"] and "undo=true" in refused["next_step"]

@@ -241,8 +241,9 @@ async def pending_one(
         grabbed_ids = {r.get("episodeId") for r in grabbed}
         season = next((e["seasonNumber"] for e in episodes if e["id"] in grabbed_ids), season)
     shown = [e for e in episodes if e["seasonNumber"] == season]
-    result["series"] = {"series_id": series_id, "season": season, "card": card(series, episodes, wanted)}
-    if (await gate.remembered(services, series))["by_plex"]:
+    by_plex = (await gate.remembered(services, series))["by_plex"]
+    result["series"] = {"series_id": series_id, "season": season, "card": card(series, episodes, wanted, by_plex=by_plex)}
+    if by_plex:
         result["order"] = (
             "The episodes of this series in the library have the numbers of Plex: import_files is closed for it, what is new goes "
             "through copy_episodes, and has_file and library of Sonarr do not tell what is inside. See plex_order with series_id"

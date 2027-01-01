@@ -80,7 +80,9 @@ these columns, a single series too:
 Take the values from card word for word; do not change, drop or add columns, keep the order of the rows. "Have" is the \
 last episode with a file, "Aired" the last one that has come out, both with the number and the date; "nothing" means \
 that there are none. "Missing" are the episodes from the section Wanted; do not look for other gaps and do not mention \
-them unless the person asks. Write everything else below the table. Releases have a table of their own, see \
+them unless the person asks. "Not known" stands there for a series with the order of Plex, because Sonarr counts by other numbers: what is \
+missing in it is for you to find in plex_order with series_id, where an episode without a file may still be the second one in the file \
+before it. Write everything else below the table. Releases have a table of their own, see \
 "Choice".
 
 The look of the queue. pending_imports without parameters gives the field table, a row for every release in the queue \
@@ -290,7 +292,8 @@ TOOLS = {
         "everything, ask which series to start with. Before a search check pending_imports and downloads: a missing "
         "episode may already be downloading or waiting for an import. Then the usual way: search_start for one season, "
         "the table of releases, the choice of the person, the download, and only then the library, first of all import_files. "
-        "Sonarr counts by its own numbers: for a series with episodes_by_plex its gaps are not reliable, see plex_order."
+        "Sonarr counts by its own numbers, so a series with episodes_by_plex may be here by mistake and its Missing says not known: "
+        "see plex_order with series_id."
     ),
     "search_start": (
         READ_GUIDE
@@ -413,6 +416,8 @@ TOOLS = {
         "place. The person may know the moment too: then begin with it. Then the whole season with three to six columns "
         "around it, for example start=36, end=48. Then the rows without a title once more, in paths, with a wider range "
         "or a smaller step.\n"
+        "Compare a title with both orders, that of Sonarr and that of Plex, before you call the number of a file wrong: a title that "
+        "does not match Sonarr may match Plex, then the file is in its place and the series only has no mark, see mark_plex_order.\n"
         "Read only what is seen on a frame. A title that cannot be read, a file without one and two episodes in one file are "
         "reported to the person. Every picture is expensive: ask for no "
         "more files and moments than needed. Changes nothing. Pictures come after the text of the answer."
