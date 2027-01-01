@@ -81,8 +81,9 @@ def before_plex(record: dict, command: str) -> None:
         raise ServiceError(
             "Server",
             f"the episodes of {record['series']} already have the order of Plex, so {command} is closed for this series, nothing was done",
-            "Sonarr and its script know only the numbers of TheTVDB and would take one episode for another. A new episode goes to the "
-            "library through copy_episodes, at once under its number of Plex. If the import or the join is really needed, tell the "
+            "Sonarr and its script know only the numbers of TheTVDB and would take one episode for another. New files come in through "
+            "copy_episodes, with the hash of their torrent from grab_release or download_id of pending_imports, under their numbers of "
+            "Plex from plex_order. If the import or the join is really needed, tell the "
             "person: first rearrange_episodes with undo=true, then this command, then the rearrangement again. If a person has "
             "rearranged the series by hand, there is no undo: they put the old names back, then mark_plex_order with by_plex=false",
         )
@@ -95,7 +96,8 @@ async def nothing_waits(services: Services, series_id: int, command: str) -> Non
         raise ServiceError(
             "Server",
             f"a download of this series still waits for an import, and the import comes before {command}, nothing was done",
-            "First import_files, or remove_from_queue if the person does not need it or nothing of it can be imported; if the record "
+            "If the person has not asked for the import, tell them that it comes first and ask. Then import_files, or remove_from_queue if "
+            "the person does not need it or nothing of it can be imported; if the record "
             "stays there, repeat with nothing_to_import=true. Then copy_episodes for what is still missing",
             downloads=sorted({r.get("title") or r["downloadId"] for r in waiting}),
         )

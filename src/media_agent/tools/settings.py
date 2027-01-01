@@ -39,7 +39,7 @@ def register(mcp: MCPServer, services: Services) -> None:
     @tool("sonarr_settings", READ)
     async def sonarr_settings(
         ctx: Context,
-        section: Section,
+        section: Annotated[Section, Field(description="What to show")],
         id: Annotated[int | None, Field(description="Show one record with all fields")] = None,
     ) -> CallToolResult:
         return await services.run(ctx, "sonarr_settings", lambda job: read(services, section, id))
@@ -47,7 +47,7 @@ def register(mcp: MCPServer, services: Services) -> None:
     @tool("update_sonarr_settings", ToolAnnotations(read_only_hint=False, destructive_hint=True, idempotent_hint=False))
     async def update_sonarr_settings(
         ctx: Context,
-        section: Literal["indexers", "quality_profiles", "custom_formats"],
+        section: Annotated[Literal["indexers", "quality_profiles", "custom_formats"], Field(description="What to change")],
         changes: Annotated[
             Changes,
             Field(

@@ -41,7 +41,8 @@ class Place(BaseModel):
     season: int = Field(ge=0, description="Its season in Plex, 0 for specials")
     episode: int = Field(ge=0, description="Its number in Plex")
     last_episode: int | None = Field(
-        None, description="For a file with several episodes: the last one. The same as episode: there is only one, whatever the name says"
+        None, description="For a file with several episodes that is to have all their numbers: the last one. The same as episode: the name "
+        "states only this one"
     )
 
 
@@ -102,7 +103,8 @@ async def mark(services: Services, series_id: int, by_plex: bool) -> dict:
     return {
         "series": series["title"],
         "episodes_by_plex": by_plex,
-        "hint": "import_files and join_audio are closed for this series now, copy_episodes takes the numbers of Plex"
+        "hint": "import_files and join_audio are closed for this series now, new files come in through copy_episodes under the numbers of "
+        "Plex, and what is missing you work out through plex_order with series_id"
         if by_plex
         else "The series follows Sonarr again, import_files and join_audio are open. No file was renamed",
     }
@@ -316,7 +318,7 @@ def plan(services: Services, home: Path, title: str, items: list[Place]) -> tupl
         if own and own.last > own.first and item.last_episode is None:
             raise ServiceError(
                 "Server", f"the name says that there are several episodes inside: {video.name}",
-                "Pass last_episode, the same number when there is only one",
+                "Pass last_episode. The same number as episode: the name states only this one",
             )  # fmt: skip
         if not own and NUMBER.search(video.stem):
             raise ServiceError(

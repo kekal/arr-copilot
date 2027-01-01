@@ -78,16 +78,17 @@ async def test_without_a_category_sonarr_does_not_see_the_release(agent, stand, 
     job_id, _, found = await agent.search(dark)
     release = {"job_id": job_id, "release_id": topic(found, "Dark Matter")["release_id"]}
     grabbed = await agent.call("grab_release", **release, with_category=False)
-    assert grabbed["status"] == "added" and "category" not in grabbed and "no category" in grabbed["hint"]
-    assert (await stand.torrents())[grabbed["hash"]]["category"] == ""
+    assert grabbed["status"] == "added" and grabbed["category"] == "media-agent" and grabbed["past_sonarr"]
+    assert (await stand.torrents())[grabbed["hash"]]["category"] == "media-agent"
+    # It is found again without the hash, and so are those of Sonarr.
+    listed = {d["hash"]: d for d in (await agent.call("downloads", active_only=False))["downloads"]}
+    assert listed[grabbed["hash"]]["past_sonarr"] and any("past_sonarr" not in d for d in listed.values())
     assert (await agent.call("downloads", hash=grabbed["hash"]))["files"]
-    listed = await agent.call("downloads", active_only=False)
-    assert grabbed["hash"] not in [d["hash"] for d in listed["downloads"]]
     await stand.refresh_queue()
     assert grabbed["hash"].upper() not in str(await agent.call("pending_imports"))
     # A repeat changes nothing and says how things are.
     again = await agent.call("grab_release", **release, with_category=False)
-    assert again["status"] == "already_exists" and "category" not in again["hint"]
+    assert again["status"] == "already_exists" and "category" not in again["hint"] and again["past_sonarr"]
 
 
 async def test_category_from_the_settings_of_the_server(impatient, stand, dark):

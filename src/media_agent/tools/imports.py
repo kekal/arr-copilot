@@ -11,7 +11,7 @@ from mcp_types import CallToolResult, ToolAnnotations
 from pydantic import BaseModel, Field
 
 from .. import facts, gate, instructions
-from ..cards import card, cards
+from ..cards import cards, full_card
 from ..clients.qbittorrent import File
 from ..errors import ServiceError
 from ..gate import is_waiting, same_download
@@ -45,7 +45,7 @@ class ImportItem(BaseModel):
         description="Language of the sound inside the video file, for example Russian. Sonarr often puts the original language. "
         "Do not include sound from separate files",
     )
-    release_group: str | None = None
+    release_group: str | None = Field(None, description="If Sonarr got it wrong")
 
 
 def register(mcp: MCPServer, services: Services) -> None:
@@ -74,10 +74,11 @@ def register(mcp: MCPServer, services: Services) -> None:
     async def import_files(
         ctx: Context,
         download_id: DownloadId,
-        series_id: int,
-        items: Annotated[list[ImportItem], Field(min_length=1)],
+        series_id: Annotated[int, Field(description="Id of the series from series_overview")],
+        items: Annotated[list[ImportItem], Field(min_length=1, description="Files to import and the episodes in them")],
         allow_replace: Annotated[
-            bool, Field(description="Replace files of another size. Sonarr will delete the old files")
+            bool,
+            Field(description="Only after the person has agreed: Sonarr deletes the files of another size that these episodes have now"),
         ] = False,
         doubts_settled: Annotated[
             bool,
@@ -85,7 +86,10 @@ def register(mcp: MCPServer, services: Services) -> None:
         ] = False,
         skip_paths: Annotated[
             list[str] | None,
-            Field(description="Files the person decided not to import. Those that match by size need not be listed"),
+            Field(
+                description="Files that are not imported now: those the person does not want, and episodes that TheTVDB does not have, "
+                "which copy_episodes takes afterwards. Files that match by size need not be listed"
+            ),
         ] = None,
         remove_from_queue: Annotated[
             bool, Field(description="Remove the record from the queue after the import")
@@ -118,7 +122,7 @@ def register(mcp: MCPServer, services: Services) -> None:
 
     @tool("remove_from_queue", ToolAnnotations(read_only_hint=False, destructive_hint=False, idempotent_hint=True))
     async def remove_from_queue(
-        ctx: Context, download_ids: Annotated[list[str], Field(min_length=1)]
+        ctx: Context, download_ids: Annotated[list[str], Field(min_length=1, description="download_id from pending_imports")]
     ) -> CallToolResult:
         return await services.run(ctx, "remove_from_queue", lambda job: remove(services, download_ids))
 
@@ -242,11 +246,12 @@ async def pending_one(
         season = next((e["seasonNumber"] for e in episodes if e["id"] in grabbed_ids), season)
     shown = [e for e in episodes if e["seasonNumber"] == season]
     by_plex = (await gate.remembered(services, series))["by_plex"]
-    result["series"] = {"series_id": series_id, "season": season, "card": card(series, episodes, wanted, by_plex=by_plex)}
+    result["series"] = {"series_id": series_id, "season": season, "card": await full_card(services, series, episodes, wanted, by_plex)}
     if by_plex:
         result["order"] = (
-            "The episodes of this series in the library have the numbers of Plex: import_files is closed for it, what is new goes "
-            "through copy_episodes, and has_file and library of Sonarr do not tell what is inside. See plex_order with series_id"
+            "The files of this series have the numbers of Plex, so import_files is closed for it. Find out which episode of Plex every "
+            "file is, plex_order with series_id and the titles in the names, and bring them in with copy_episodes, hash is the "
+            "download_id. has_file and library here are by the numbers of Sonarr and do not tell what is there"
         )
     result["episodes"] = [facts.episode_fact(e) for e in shown]
     result["library"] = [facts.library_file(f, episodes) for f in files if f.get("seasonNumber") == season]
@@ -667,7 +672,10 @@ async def join(services: Services, job: Job, series_id: int, nothing_to_import: 
     except ServiceError as error:
         if error.status != 400:
             raise
-        problem = "some tracks were not joined, these files stayed as they were. The reasons are in the log of the script, /config/logs/join-audio.txt of Sonarr"
+        problem = (
+            "some tracks were not joined, these files stayed as they were. Tell the person which ones, see still_separate. The reasons are in "
+            "/config/logs/join-audio.txt inside the container of Sonarr, which only the person can open"
+        )
     finally:
         ignored = any(t["id"] == tag["id"] for t in await sonarr.tags())
         if ignored:

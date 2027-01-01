@@ -21,12 +21,12 @@ async def test_the_order_of_plex(agent, stand, dark):
     found = await agent.finish_or(await agent.call("plex_order", url=f"{SHOW}/season/1", series_id=dark))
     first = next(s for s in found["seasons"] if s["season"] == 1)["episodes"]
     # The table also has the file on the disk and the number in the release, when the tests before have imported something.
-    assert [{k: v for k, v in e.items() if k not in ("file", "release")} for e in first[:2]] == [
-        {"episode": 1, "title": "Lies", "sonarr": "S1E2"},
-        {"episode": 2, "title": "Secrets", "sonarr": "S1E1"},
+    assert [{k: v for k, v in e.items() if k not in ("file", "file_minutes", "release")} for e in first[:2]] == [
+        {"episode": 1, "title": "Lies", "minutes": 65, "sonarr": "S1E2"},
+        {"episode": 2, "title": "Secrets", "minutes": 125, "sonarr": "S1E1"},
     ]
     # Nothing is made up for an episode that Sonarr does not know.
-    assert first[2] == {"episode": 3, "title": "Never Seen by TheTVDB"}
+    assert first[2] == {"episode": 3, "title": "Never Seen by TheTVDB", "minutes": 185}
     assert found["all_seasons"] == [0, 1, 3] and "Season 3" in found["problems"][0]
     # One season could not be read, so nobody can say what is left without a pair.
     assert "without_a_pair" not in found["sonarr"] and "seasons that were read" in found["hint"]
@@ -115,11 +115,12 @@ async def test_from_the_downloads_to_the_order_of_plex(agent, stand, dark):
     # The door is closed, also after a restart of the server.
     await stand.restart("media-agent")
     overview = await agent.call("series_overview", series_id=dark)
-    assert overview["episodes_by_plex"] is True and "copy_episodes" in overview["order"]
+    assert overview["episodes_by_plex"] is True and "plex_order" in overview["missing"] and "Missing" not in overview["card"]
     library = await agent.call("series_overview")
     row = next(s["card"] for s in library["library"] if s["series_id"] == dark)
-    assert "Dark" in library["episodes_by_plex"] and row["Missing"] == overview["card"]["Missing"]
-    assert row["Missing"].startswith("not known")
+    assert "Dark" in library["episodes_by_plex"] and "Missing" not in row
+    wanted = await agent.call("wanted")
+    assert [s["series_id"] for s in wanted["by_plex"]] == [dark] and dark not in {s["series_id"] for s in wanted["wanted"]}
     assert "order of Plex" in (await agent.fail("join_audio", series_id=dark))["error"]
     refused = await agent.fail("import_files", download_id=torrent, series_id=dark, items=[{"path": video, "episode_ids": [1]}])
     assert "order of Plex" in refused["error"] and "undo=true" in refused["next_step"]

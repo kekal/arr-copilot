@@ -1,6 +1,7 @@
 """grab_release, downloads, add_series."""
 
 import asyncio
+from datetime import UTC, datetime
 from typing import Annotated, Any, Literal
 
 from mcp.server.mcpserver import Context, MCPServer
@@ -8,7 +9,7 @@ from mcp_types import CallToolResult, ToolAnnotations
 from pydantic import Field
 
 from .. import gate, instructions
-from ..cards import card, cards
+from ..cards import cards, full_card
 from ..compact import human_size, human_time
 from ..errors import ServiceError
 from ..jobs import Job
@@ -47,12 +48,12 @@ def register(mcp: MCPServer, services: Services) -> None:
     async def grab_release(
         ctx: Context,
         job_id: Annotated[str, Field(description="The job from search_start")],
-        release_id: str,
+        release_id: Annotated[str, Field(description="The release the person has chosen, from the result of this job")],
         episode_ids: Annotated[
             list[int] | None,
             Field(
                 description="All real episodes of the release, those already in the library too; with only_files those of the "
-                "chosen files. Only for a release from Sonarr, required there"
+                "chosen files. Only for a release from Sonarr, required there unless with_category=false"
             ),
         ] = None,
         quality: Annotated[
@@ -74,7 +75,7 @@ def register(mcp: MCPServer, services: Services) -> None:
             bool,
             Field(
                 description="Leave true, as usual. False in two cases: the series has episodes_by_plex, or the person wants the release "
-                "apart from the library. It then goes to qBittorrent without a category, and Sonarr neither sees nor imports it"
+                "apart from the library. It then goes to qBittorrent with the category media-agent, and Sonarr neither sees nor imports it"
             ),
         ] = True,
     ) -> CallToolResult:
@@ -303,6 +304,7 @@ async def change_files(services: Services, torrent_hash: str, switch_on: list[st
     await services.qbittorrent.switch_files(torrent_hash, on, True)
     await services.qbittorrent.switch_files(torrent_hash, off, False)
     more = any(files[i].progress < 1 for i in on)
+    category = await watched(services) if more else None
     if more:
         # qBittorrent counts the percent anew only every second or two and says "100" until then.
         for _ in range(10):
@@ -317,9 +319,15 @@ async def change_files(services: Services, torrent_hash: str, switch_on: list[st
             if not more
             else "The files are being downloaded, the progress is in downloads. Import them with pending_imports and this hash "
             "as download_id: a release that was already imported does not come back to the list"
-            if known.get("category")
-            else "The files are being downloaded, the progress is in downloads with hash. The torrent has no category, so there "
-            "is nothing to import"
+            if known.get("category") and known["category"] == category
+            else "The files are being downloaded, the progress is in downloads with hash. Sonarr did not answer, so it is not known whether "
+            "this torrent is one of its own"
+            if category is None and not past_sonarr(known)
+            else "The files are being downloaded, the progress is in downloads with hash. The torrent has a category of the person, so Sonarr "
+            "does not see it"
+            if not past_sonarr(known)
+            else "The files are being downloaded, the progress is in downloads with hash. Sonarr does not see this torrent and does not "
+            "import it; for a series with episodes_by_plex copy_episodes brings it to the library when the download has ended"
         ),
     }
 
@@ -369,6 +377,14 @@ async def language_objects(services: Services, names: list[str]) -> list[dict]:
     return [known[name.casefold()] for name in names]
 
 
+# Downloads that Sonarr must not see. The label is only there to find them again, in any conversation.
+PAST_SONARR = "media-agent"
+
+
+def past_sonarr(torrent: dict) -> bool:
+    return (torrent.get("category") or "") in ("", PAST_SONARR)
+
+
 async def sonarr_category(services: Services) -> str:
     """The category that Sonarr watches in qBittorrent."""
     if services.config.sonarr_category:
@@ -390,9 +406,22 @@ async def sonarr_category(services: Services) -> str:
     )
 
 
+async def watched(services: Services) -> str | None:
+    """The same, None when Sonarr does not answer or has none."""
+    try:
+        return await sonarr_category(services)
+    except ServiceError:
+        return None
+
+
 async def grab_directly(services: Services, release: Release, only_files: list[str], with_category: bool) -> dict:
     """Straight to qBittorrent, past Sonarr."""
-    category = await sonarr_category(services) if with_category else ""
+    category = await sonarr_category(services) if with_category else PAST_SONARR
+    if not with_category and await watched(services) == PAST_SONARR:
+        raise ServiceError(
+            "Server", f"cannot hide this download from Sonarr, which itself watches the category {PAST_SONARR}. Nothing was downloaded",
+            "The person gives the download client of Sonarr another category",
+        )  # fmt: skip
     torrent = await load_torrent(services, release)
     if torrent is not None:
         # The file itself is sent, so qBittorrent needs no access to Jackett.
@@ -404,7 +433,7 @@ async def grab_directly(services: Services, release: Release, only_files: list[s
         if torrent_hash is None:
             raise ServiceError("Tracker", "the magnet link has no hash of version 1", "Choose another release")
     if known := await services.qbittorrent.find(torrent_hash):
-        return already_there(known, category)
+        return already_there(known, category, with_category)
     added = await services.qbittorrent.add(source, torrent_hash, category)
     if added is None:
         raise ServiceError(
@@ -413,10 +442,9 @@ async def grab_directly(services: Services, release: Release, only_files: list[s
     if added.get("category") != category:
         raise ServiceError(
             "qBittorrent",
-            f"added the torrent without the category '{category}', Sonarr will not see it"
-            if category
-            else f"added the torrent with the category '{added.get('category')}'",
-            "Set the category in qBittorrent" if category else "Remove the category in qBittorrent",
+            f"added the torrent without the category '{category}', "
+            + ("Sonarr will not see it" if with_category else "downloads without hash will not list it"),
+            "The person sets the category in qBittorrent",
             hash=torrent_hash,
         )
     release.hash = torrent_hash
@@ -426,26 +454,31 @@ async def grab_directly(services: Services, release: Release, only_files: list[s
         "category": category,
         "hint": "The progress is in downloads. The torrent went straight to qBittorrent, so episode_ids, quality and languages "
         "are not kept: name them at the import through pending_imports and import_files"
-        if category
-        else "The torrent has no category: Sonarr will not import it, and downloads shows it only with hash. Remember the hash",
+        if with_category
+        else "Sonarr does not see this torrent and will not import it, downloads lists it with past_sonarr. If the series has "
+        "episodes_by_plex, copy_episodes brings it to the library when the download has ended",
     }
     return await leave_only(services, release, only_files, answer)
 
 
-def already_there(torrent: dict, category: str) -> dict:
+def already_there(torrent: dict, category: str, with_category: bool = True) -> dict:
     note = ""
-    if torrent.get("category") != category:
-        note = (
-            f". Its category is not '{category}', Sonarr does not see it"
-            if category
-            else f". It has the category '{torrent['category']}': if that is the one of Sonarr, Sonarr may import it"
-        )
+    if with_category and torrent.get("category") != category:
+        note = f". Its category is not '{category}', Sonarr does not see it"
+    elif not with_category and not past_sonarr(torrent):
+        note = f". It has the category '{torrent['category']}': if that is the one of Sonarr, Sonarr may import it"
+    elif not with_category and not torrent.get("category"):
+        note = ". It has no category, so only downloads with its hash shows it"
     return {
         "status": "already_exists",
         **download_fact(torrent),
         "category": torrent.get("category"),
         "hint": f"The torrent is already in qBittorrent, nothing was added and its files were not changed, see choose_files{note}",
     }
+
+
+def added_on(seconds: int | None) -> str | None:
+    return f"{datetime.fromtimestamp(seconds, UTC):%d.%m.%Y %H:%M} UTC" if seconds and seconds > 0 else None
 
 
 def download_fact(torrent: dict) -> dict:
@@ -456,6 +489,8 @@ def download_fact(torrent: dict) -> dict:
     return {
         "title": torrent["name"],
         "hash": torrent["hash"],
+        "past_sonarr": past_sonarr(torrent) or None,
+        "added": added_on(torrent.get("added_on")),
         "percent": int(torrent.get("progress", 0) * 1000) / 10,
         "size": human_size(torrent.get("size")),
         "size_of_all_files": human_size(whole) if whole and size and whole > size else None,
@@ -469,10 +504,20 @@ def download_fact(torrent: dict) -> dict:
 async def list_downloads(services: Services, active_only: bool) -> dict:
     category = await sonarr_category(services)
     torrents = await services.qbittorrent.torrents(category=category)
+    if category != PAST_SONARR:
+        torrents = [*torrents, *await services.qbittorrent.torrents(category=PAST_SONARR)]
     shown = [t for t in torrents if not active_only or t.get("progress", 0) < 1]
-    result: dict[str, Any] = {"category": category, "total": len(shown), "downloads": [download_fact(t) for t in shown]}
+    facts_of = [download_fact(t) for t in shown]
+    if category == PAST_SONARR:
+        # Sonarr itself uses this name, then it tells nothing.
+        facts_of = [fact | {"past_sonarr": None} for fact in facts_of]
+    result: dict[str, Any] = {"category": category, "total": len(shown), "downloads": facts_of}
     if active_only and len(torrents) > len(shown):
-        result["hint"] = f"Finished: {len(torrents) - len(shown)}. Those not imported yet are in pending_imports"
+        done = [t for t in torrents if t.get("progress", 0) >= 1]
+        own = sum(past_sonarr(t) for t in done) if category != PAST_SONARR else 0
+        result["hint"] = f"Finished: {len(done)}, active_only=false lists them. Those of Sonarr that are not imported yet are in pending_imports" + (
+            f". {own} of the finished ones went past Sonarr, pending_imports does not show these" if own else ""
+        )
     return result
 
 
@@ -534,7 +579,9 @@ async def add(
         "status": "added",
         "series_id": created["id"],
         "title": created["title"],
-        "card": card(created, episodes, await sonarr.wanted()),
+        "card": await full_card(
+            services, created, episodes, await sonarr.wanted(), (await gate.remembered(services, created))["by_plex"]
+        ),
         "type": created.get("seriesType"),
         "quality_profile": profile["name"],
         "root_folder": folder["path"],

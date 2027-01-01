@@ -17,6 +17,7 @@ PARALLEL = 4
 WAITING = {"importPending", "importBlocked"}
 WAITS = "waits for an import"
 NOTHING = "nothing"
+BY_PLEX = "order of Plex"
 # After every value that rests on a season Sonarr has only supposed, or on numbers that can be read in two ways.
 GUESS = ", not verified"
 
@@ -247,6 +248,7 @@ async def table(services: Services, queue: list[dict]) -> tuple[list[dict], str 
     titles = {i: [t for r in releases if r["series_id"] == i for t in r["titles"]] for i in known}
     russian = await services.names.russian([(series[i][0], titles[i]) for i in known])
 
+    marked = await asyncio.to_thread(services.orders.by_plex)
     rows = []
     for item in releases:
         records = groups[item["id"]]
@@ -264,6 +266,9 @@ async def table(services: Services, queue: list[dict]) -> tuple[list[dict], str 
             season = seasons.pop() if certain else season
             columns = {"Series": about_series["title"], "Russian title": russian.get(about_series["id"]) or UNKNOWN}
             facts_of = cells(item["files"], episodes, library, sizes, item["imported"], season, guess, certain)
+            if about_series.get("tvdbId") in marked:
+                # Counted by the numbers of Sonarr, which these files do not have.
+                facts_of |= dict.fromkeys(("In library", "New", "Overwrites", "Imported"), BY_PLEX)
         else:
             columns["Series"] += " (not recognised by Sonarr)"
         columns = {k: v.replace("|", "/") for k, v in columns.items()}

@@ -10,7 +10,7 @@ import io
 import json
 import sys
 import threading
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from typing import Any
 
 # Large enough to read a title at the first try: a second try costs more than a larger frame.
@@ -23,6 +23,7 @@ PARALLEL = 3
 LARGE = threading.Lock()
 MAX_LATE = 2.0
 PAGE_TIMEOUT = 300
+LENGTHS_TIMEOUT = 120
 
 
 def clock(seconds: float) -> str:
@@ -42,20 +43,62 @@ def episodes_on_page(moments: int) -> int:
 
 async def page(files: list[dict], moments: list[float]) -> tuple[bytes, list[str]]:
     """A JPEG with the frames of these files, and what went wrong with some of them."""
+    out = await apart({"files": files, "moments": moments}, PAGE_TIMEOUT)
+    problems, _, picture = out.partition(b"\n")
+    return picture, json.loads(problems)
+
+
+async def apart(task: dict, timeout: float) -> bytes:
+    """Run this module as a process of its own and return what it has written."""
     process = await asyncio.create_subprocess_exec(
         sys.executable, "-m", __name__, stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE,
         stderr=asyncio.subprocess.PIPE,
     )  # fmt: skip
     try:
-        async with asyncio.timeout(PAGE_TIMEOUT):
-            out, err = await process.communicate(json.dumps({"files": files, "moments": moments}).encode())
+        async with asyncio.timeout(timeout):
+            out, err = await process.communicate(json.dumps(task).encode())
     finally:
         if process.returncode is None:
             process.kill()
     if process.returncode or not out:
         raise RuntimeError(f"code {process.returncode}: {err.decode(errors='replace')[-300:]}")
-    problems, _, picture = out.partition(b"\n")
-    return picture, json.loads(problems)
+    return out
+
+
+async def lengths(paths: list[str]) -> dict[str, float]:
+    """Seconds of the videos, only the beginning of a file is opened. What was read before a crash or the end of the time is kept."""
+    found: dict[str, float] = {}
+    if not paths:
+        return found
+    process = await asyncio.create_subprocess_exec(
+        sys.executable, "-m", __name__, stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE,
+        stderr=asyncio.subprocess.DEVNULL,
+    )  # fmt: skip
+    try:
+        async with asyncio.timeout(LENGTHS_TIMEOUT):
+            process.stdin.write(json.dumps({"lengths": paths}).encode())
+            await process.stdin.drain()
+            process.stdin.close()
+            while line := await process.stdout.readline():
+                place, seconds = json.loads(line)
+                found[paths[place]] = seconds
+    except (TimeoutError, OSError, ValueError):
+        pass
+    finally:
+        if process.returncode is None:
+            with contextlib.suppress(ProcessLookupError):
+                process.kill()
+    return found
+
+
+def length_of(path: str) -> float | None:
+    import av
+
+    try:
+        with av.open(path) as container:
+            return container.duration / av.time_base if container.duration else None
+    except Exception:  # noqa: BLE001 - one broken file must not spoil the others
+        return None
 
 
 def frame_at(path: str, moments: list[float]) -> list[Any]:
@@ -125,5 +168,12 @@ def draw(files: list[dict], moments: list[float]) -> tuple[bytes, list[str]]:
 
 if __name__ == "__main__":
     asked = json.load(sys.stdin)
+    if "lengths" in asked:
+        with ThreadPoolExecutor(PARALLEL) as pool:
+            work = {pool.submit(length_of, path): place for place, path in enumerate(asked["lengths"])}
+            for ready in as_completed(work):
+                if ready.result():
+                    print(json.dumps([work[ready], ready.result()]), flush=True)
+        sys.exit()
     picture, problems = draw(asked["files"], asked["moments"])
     sys.stdout.buffer.write(json.dumps(problems).encode() + b"\n" + picture)

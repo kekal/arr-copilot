@@ -49,13 +49,14 @@ from media_agent.library import numbers, separate_sound
 from media_agent.media import Media
 from media_agent.orders import Orders
 from media_agent.pages import Descriptions, decode, describe
-from media_agent.plex import Plex, episodes_of, seasons_of
+from media_agent.plex import Plex, episodes_of, minutes_of, seasons_of
 from media_agent.pending import cells, state, table
 from media_agent.rows import episodes, episodes_in_title, height, row, sound_inside, video_format, without_empty
 from media_agent.selection import all_but, find_files, with_tracks
 from media_agent.titles import Names, base, from_releases, originals, search_names
 from media_agent.tools.logs import line
 from media_agent.tools import copying, rearranging
+from media_agent.tools import grab as grab_module
 from media_agent.tools import imports as imports_module
 from media_agent.tools import order as order_module
 from media_agent.tools import search as search_module
@@ -180,9 +181,9 @@ def test_card_of_a_series():
     }  # fmt: skip
     assert card(series, episodes, wanted, now + timedelta(minutes=30))["Aired"] == "S1E5, 20.12.2026"
     # Gaps that Sonarr does not want are not mentioned.
-    # By the numbers of Plex the gaps of Sonarr are made up, the rest of the row stays.
-    marked = card(series, episodes, wanted, now, by_plex=True)
-    assert marked == card(series, episodes, wanted, now) | {"Missing": "not known, the files have the numbers of Plex"}
+    # By the numbers of Plex the gaps of Sonarr are made up: no value is better than a wrong one or a text that looks like one.
+    by_plex = card(series, episodes, wanted, now, by_plex=True)
+    assert list(by_plex) == ["Series", "Aired"] and by_plex["Aired"].endswith(", number of Sonarr")
     plain = card({**series, "title": "Series (2026)"}, episodes, [], now)
     assert plain["Series"] == "Series (2026)" and plain["Missing"] == "nothing"
     undated = {"seasonNumber": 2, "episodeNumber": 9, "hasFile": True}
@@ -413,7 +414,7 @@ def test_state_of_a_download():
     assert state([record | {"status": "completed", "trackedDownloadState": "importBlocked"}]) == "waits for an import"
 
 
-async def test_the_queue_without_qbittorrent():
+async def test_the_queue_without_qbittorrent(tmp_path):
     asked = []
 
     class Fake:
@@ -423,13 +424,13 @@ async def test_the_queue_without_qbittorrent():
                     asked.append(args)
                     raise ServiceError("qBittorrent", "has banned the login", "Wait an hour", status=status)
                 known = [{"id": 5, "seasonNumber": 1, "episodeNumber": 12}]
-                answers = {"series_by_id": {"id": 1, "title": "Dark"}, "russian": {}, "comment": "", "episodes": known}
+                answers = {"series_by_id": {"id": 1, "tvdbId": 7, "title": "Dark"}, "russian": {}, "comment": "", "episodes": known}
                 return answers.get(name, [])
 
             return answer
 
     fake = Fake()
-    services = SimpleNamespace(sonarr=fake, qbittorrent=fake, names=fake)
+    services = SimpleNamespace(sonarr=fake, qbittorrent=fake, names=fake, orders=Orders(""))
     episode = {"seasonNumber": 1, "episodeNumber": 12}
     waiting = {"status": "completed", "trackedDownloadState": "importPending", "seriesId": 1, "episode": episode}
     queue = [waiting | {"downloadId": i, "title": i} for i in ("A", "B", "C")]
@@ -443,6 +444,11 @@ async def test_the_queue_without_qbittorrent():
     status = 404
     rows, problem = await table(services, queue)
     assert len(asked) == 4 and problem is None and len(rows) == 3
+    # With the order of Plex nothing counted by Sonarr is shown as a fact.
+    services.orders = Orders(str(tmp_path))
+    services.orders.put({"tvdb_id": 7, "series": "Dark", "by_plex": True, "work": None})
+    rows, _ = await table(services, queue)
+    assert all(r["columns"][name] == "order of Plex" for r in rows for name in ("In library", "New", "Overwrites", "Imported"))
 
 
 async def test_russian_titles_are_kept(tmp_path):
@@ -965,6 +971,68 @@ def test_the_page_of_plex():
             plex.slug(address)
 
 
+def test_lengths_of_plex():
+    def item(address, length):
+        return f'{{"link":{{"url":"{address}"}},"facts":[{{"font":"caption","id":"duration","content":"{length}"}}]}},'
+
+    data = "".join((
+        item("/show/x-y/season/1/episode/1", "11m"), item("/en-GB/show/x-y/season/1/episode/2", "1h 35m"), item("/show/x-y/season/1/episode/3", "2h"),
+        item("/show/x-y/season/1/episode/4", "soon"), '{"link":{"url":"/show/x-y/season/1/episode/5"}},',
+        item("/show/other/season/1/episode/6", "50m"), item("/show/x-y/season/1/episode/1", "99m"),
+    ))  # fmt: skip
+    # The data comes in pieces that are cut anywhere.
+    page = "".join(f"<script>self.__next_f.push([1,{json.dumps(data[i : i + 50])}])</script>" for i in range(0, len(data), 50))
+    assert minutes_of(page, "x-y", 1) == {1: 11, 2: 95, 3: 120}
+    assert minutes_of("<html>another site</html>", "x-y", 1) == {} == minutes_of(page, "x-y", 2)
+
+
+async def test_lengths_of_files(tmp_path, monkeypatch):
+    """Sonarr knows its own files, the others are opened once; what cannot be read is only absent."""
+    shelf = Shelf(tmp_path, *(f"Season 1/S.S1E{n}.mkv" for n in (1, 2, 3, 4)))
+    one, two, three, four = (shelf.home / f"Season 1/S.S1E{n}.mkv" for n in (1, 2, 3, 4))
+    with av.open(str(two), "w", format="matroska") as container:
+        stream = container.add_stream("mpeg4", rate=1)
+        stream.codec_context.width, stream.codec_context.height, stream.codec_context.pix_fmt = 64, 64, "yuv420p"
+        for _ in range(120):
+            container.mux(stream.encode(av.VideoFrame.from_image(Image.new("RGB", (64, 64)))))
+        container.mux(stream.encode(None))
+
+    async def files(_):
+        return [
+            {"path": str(one), "size": one.stat().st_size, "mediaInfo": {"runTime": "23:04"}},
+            # The file was replaced since.
+            {"path": str(two), "size": 1, "mediaInfo": {"runTime": "1:02:03"}},
+            {"path": str(four), "size": four.stat().st_size},
+        ]
+
+    shelf.services.sonarr.episode_files = files
+    paths = [one, two, three, four, shelf.home / "gone.mkv"]
+    assert await order_module.file_minutes(shelf.services, 1, paths) == {one: 23, two: 2}
+    opened = []
+
+    async def lengths(names):
+        opened.extend(names)
+        return {}
+
+    monkeypatch.setattr(frames, "lengths", lengths)
+    assert await order_module.file_minutes(shelf.services, 1, paths) == {one: 23, two: 2} and str(two) not in opened
+    assert [order_module.clock_seconds(t) for t in ("23:04", "1:02:03", "0:11:30.5", "", None, "x")] == [1384, 3723, 690, None, None, None]
+
+
+async def test_one_file_that_hangs_does_not_take_the_other_lengths(tmp_path, monkeypatch):
+    good, stuck = tmp_path / "a.mkv", tmp_path / "b.mkv"
+    with av.open(str(good), "w") as container:
+        stream = container.add_stream("mpeg4", rate=1)
+        stream.codec_context.width, stream.codec_context.height, stream.codec_context.pix_fmt = 64, 64, "yuv420p"
+        for _ in range(60):
+            container.mux(stream.encode(av.VideoFrame.from_image(Image.new("RGB", (64, 64)))))
+        container.mux(stream.encode(None))
+    os.mkfifo(stuck)
+    monkeypatch.setattr(frames, "LENGTHS_TIMEOUT", 4)
+    found = await frames.lengths([str(stuck), str(good), str(tmp_path / "none.mkv")])
+    assert list(found) == [str(good)] and round(found[str(good)]) == 60
+
+
 def test_only_the_same_titles_are_paired():
     def episode(season, number, title):
         return {"id": season * 100 + number, "seasonNumber": season, "episodeNumber": number, "title": title}
@@ -1026,6 +1094,9 @@ class Shelf:
             async def queue(self):
                 return test.queue
 
+            async def episode_files(self, _):
+                return []
+
         class Torrents:
             async def find(self, value):
                 return {"save_path": str(root / "downloads")} if value == "h" else None
@@ -1038,7 +1109,7 @@ class Shelf:
 
         self.services = SimpleNamespace(
             sonarr=Sonarr(), qbittorrent=Torrents(), media=Media((str(root / "tv"), str(root / "downloads"))),
-            config=SimpleNamespace(state_folder=str(root / "state")), jobs=Jobs(), attention=None, orders=Orders(str(root / "state")),
+            config=SimpleNamespace(state_folder=str(root / "state")), jobs=Jobs(), attention=None, orders=Orders(str(root / "state")), lengths={},
         )  # fmt: skip
 
     def put(self, path, text, number=0):
@@ -2143,10 +2214,15 @@ async def test_the_table_of_an_order(tmp_path):
         ]
 
     shelf.services.sonarr.episodes, shelf.services.sonarr.series_history = every, history
+
+    async def files(_):
+        return [{"path": str(p), "size": p.stat().st_size, "mediaInfo": {"runTime": "22:40"}} for p in shelf.home.rglob("S.*")]
+
+    shelf.services.sonarr.episode_files = files
     plex = {1: {1: "Two", 2: "One", 3: "Three", 4: "Four", 9: "Extra"}}
     rows, about = await order_module.compare(shelf.services, 1, plex, True)
-    assert rows[1, 1] == {"sonarr": "S1E2", "file": "S1E2", "release": None}
-    assert rows[1, 2] == {"sonarr": "S1E1", "file": "S1E1", "release": "S1E5"}
+    assert rows[1, 1] == {"sonarr": "S1E2", "file": "S1E2", "release": None, "file_minutes": 23}
+    assert rows[1, 2] == {"sonarr": "S1E1", "file": "S1E1", "release": "S1E5", "file_minutes": 23}
     assert rows[1, 3] == {"sonarr": "S1E3", "file": None, "release": "no number"}
     # The number says nothing about an episode that Sonarr does not have.
     assert rows[1, 9] == {"sonarr": None, "file": None, "release": None}
@@ -2154,7 +2230,7 @@ async def test_the_table_of_an_order(tmp_path):
     assert about["files_sonarr_did_not_import"] == "S1: 2" and about["episodes_by_plex"] is False
     await shelf.place(shelf.item("Season 1/S.S1E1.mkv", 1, 2), shelf.item("Season 1/S.S1E2.mkv", 1, 1))
     rows, about = await order_module.compare(shelf.services, 1, plex, True)
-    assert rows[1, 1] == {"sonarr": "S1E2", "file": "S1E1", "release": None} and rows[1, 9]["file"] == "S1E9"
+    assert rows[1, 1] == {"sonarr": "S1E2", "file": "S1E1", "release": None, "file_minutes": 23} and rows[1, 9]["file"] == "S1E9"
     assert about["episodes_by_plex"] and about["files_without_a_pair"] == "x.mkv"
     # A file of several episodes is one file, and what Sonarr has imported may have been replaced by another one.
     await shelf.undo()
@@ -2243,6 +2319,62 @@ async def test_a_sample_is_from_the_middle(monkeypatch, tmp_path):
     for wrong in ({"end": 126}, {"start": 5, "end": 4}):
         with pytest.raises(ServiceError, match="1 to 42"):
             await ask(**wrong)
+
+
+async def test_series_by_plex_are_a_work_and_not_a_row(tmp_path):
+    """Sonarr sees gaps in one of them and none in the other, and neither says anything about the files."""
+
+    class Fake:
+        async def wanted(self):
+            return [{"seriesId": n, "seasonNumber": 1, "episodeNumber": 2, "airDateUtc": f"2026-0{n}-01T00:00:00Z"} for n in (1, 2)]
+
+        async def series(self):
+            return [{"id": n, "tvdbId": n * 10, "title": f"Series {n}", "path": str(tmp_path / "tv" / str(n))} for n in (1, 2, 3, 4)]
+
+        async def episodes(self, _):
+            return []
+
+    orders_now = Orders(str(tmp_path / "state"))
+    services = SimpleNamespace(sonarr=Fake(), orders=orders_now, media=Media((str(tmp_path / "tv"),)))
+    for name in ("2/Season 14/S.S14E5-E6.mkv", "2/Season 2/S.S2E40.mkv", "2/Specials/S.S0E99.mkv"):
+        (tmp_path / "tv" / name).parent.mkdir(parents=True, exist_ok=True)
+        (tmp_path / "tv" / name).write_text("x")
+    usual = await search_module.wanted_list(services)
+    assert [r["series_id"] for r in usual["wanted"]] == [2, 1] and usual["by_plex"] == [] and usual["how"] is None
+    for tvdb in (20, 30):
+        orders_now.put({"tvdb_id": tvdb, "series": "x", "by_plex": True, "work": None})
+    found = await search_module.wanted_list(services)
+    assert [r["series_id"] for r in found["wanted"]] == [1] and found["episodes_total"] == 1
+    assert [r["series_id"] for r in found["by_plex"]] == [2, 3] and not any("Missing" in r["card"] for r in found["by_plex"])
+    assert "plex_order" in found["how"] and "not complete yet" in found["hint"]
+    # Sonarr does not know the files of season 14, the disk does.
+    assert [r["card"]["Have"] for r in found["by_plex"]] == ["S14E6", "nothing"]
+    # Videos without readable numbers are not "nothing".
+    (tmp_path / "tv/3").mkdir()
+    (tmp_path / "tv/3/Show 1x02.mkv").write_text("x")
+    assert "Have" not in (await search_module.wanted_list(services))["by_plex"][1]["card"]
+    services.media = Media(())
+    assert "Have" not in (await search_module.wanted_list(services))["by_plex"][0]["card"]
+
+
+def test_every_parameter_is_explained():
+    from mcp.server.mcpserver import MCPServer
+
+    from media_agent import main as main_module
+    from media_agent.services import Services
+
+    services = Services.create(Config.from_env(ENV))
+    mcp = MCPServer("texts")
+    for module in (main_module.search, main_module.grab, main_module.imports, main_module.copying, main_module.order,
+                   main_module.rearranging, main_module.settings, main_module.logs, main_module.sites):  # fmt: skip
+        module.register(mcp, services)
+    tools = asyncio.run(mcp.list_tools())
+    bare = []
+    for tool in tools:
+        assert len(tool.description) <= 2000, tool.name
+        for owner, schema in ((tool.name, tool.input_schema), *tool.input_schema.get("$defs", {}).items()):
+            bare += [f"{owner}.{name}" for name, about in schema.get("properties", {}).items() if not about.get("description")]
+    assert not bare and len(tools) == 23
 
 
 async def test_similar_series_do_not_wait_for_the_internet(monkeypatch):
@@ -2417,11 +2549,30 @@ async def test_a_release_kept_apart_is_not_offered_for_the_import():
         return files
 
     client = SimpleNamespace(find=find, all_files=all_files, switch_files=nothing)
-    services = SimpleNamespace(qbittorrent=client)
-    assert "nothing to import" in (await change_files(services, "h", ["a/2.mkv"], []))["hint"]
+    services = SimpleNamespace(qbittorrent=client, config=SimpleNamespace(sonarr_category="tv-sonarr"))
+    assert "Sonarr does not see this torrent" in (await change_files(services, "h", ["a/2.mkv"], []))["hint"]
     torrent["category"] = "tv-sonarr"
     assert "pending_imports" in (await change_files(services, "h", ["a/2.mkv"], []))["hint"]
-    # The files could not be chosen: the hash is named, because downloads does not list a torrent without a category.
+    torrent["category"] = "films"
+    hint = (await change_files(services, "h", ["a/2.mkv"], []))["hint"]
+    assert "category of the person" in hint and "pending_imports" not in hint
+    assert grab_module.added_on(1_767_225_600) == "01.01.2026 00:00 UTC" and grab_module.added_on(-1) is None
+    services.config.sonarr_category, services.sonarr = "", SimpleNamespace(download_clients=refuse)
+    assert "did not answer" in (await change_files(services, "h", ["a/2.mkv"], []))["hint"]
+    # When Sonarr itself watches the name of our label, nothing is hidden from it.
+    services.config.sonarr_category = "media-agent"
+    with pytest.raises(ServiceError, match="Nothing was downloaded"):
+        await grab_module.grab_directly(services, None, [], False)
+
+    async def torrents(**_):
+        return [torrent | {"category": "media-agent", "progress": 1}]
+
+    client.torrents = torrents
+    found = await grab_module.list_downloads(services, False)
+    assert found["downloads"][0]["past_sonarr"] is None
+    for category, own in (("", True), ("media-agent", True), ("tv-sonarr", None)):
+        assert grab_module.download_fact(torrent | {"category": category})["past_sonarr"] is own
+    # The files could not be chosen: the hash is named.
     client.switch_files = refuse
     failed = await leave_only(services, SimpleNamespace(hash="h"), ["a/1.mkv"], {})
     assert "problem" in failed and "its hash is h" in failed["hint"]

@@ -56,7 +56,8 @@ class Copy(BaseModel):
         ge=0, description="The number it gets: that of the release, or that of Plex when the series already has the order of Plex"
     )
     last_episode: int | None = Field(
-        None, description="For a file with several episodes: the last one. The same as episode: there is only one, whatever the name says"
+        None, description="For a file with several episodes that is to have all their numbers: the last one. The same as episode: the name "
+        "states only this one"
     )
     hash: str | None = Field(None, description="The hash of its torrent from downloads")
     tracks: list[str] | None = Field(
@@ -138,13 +139,16 @@ async def copy(
             "hint": "Nothing was changed. "
             + (
                 "First show replacements as one table, every row and column word for word, and say that the files in the columns Deleted "
-                "and Deleted with it go for good: there is no undo. Say also which sound is lost, if the new file does not have it. One "
+                "and Deleted with it go for good: there is no undo. Say also what is lost, sound that the new file does not have or a "
+                "second episode inside the old one. One "
                 "agreement to the whole table is enough. If the person refuses some rows, leave only the videos in Put instead of those "
                 "rows out of items and ask for a new plan. "
                 if table
                 else ""
             )
-            + "Show the person the plan as a table, what goes where, and notes if there are any. After the "
+            + "Show the person the plan as a table, what goes where, "
+            + ("without the files that replacements already has, " if table else "")
+            + "and notes if there are any. After the "
             "agreement repeat the same items with apply=true and this revision" + (", and with allow_replace=true" if table else ""),
         }
     if revision != actual:
@@ -224,7 +228,7 @@ async def import_first(services: Services, items: list[Copy]) -> None:
             "Server",
             "this release still waits for an import, and the import comes before the copy, nothing was done",
             "import_files with all the episodes that Sonarr knows, and in skip_paths those that it does not have. If it can import nothing "
-            "of this release, remove_from_queue; if the record stays there, repeat with nothing_to_import=true",
+            "of this release, remove_from_queue, the files stay; if the record stays too, repeat with nothing_to_import=true",
             downloads=sorted({r.get("title") or r["downloadId"] for r in waiting}),
         )
 
@@ -267,7 +271,7 @@ def plan(
         if own and own.last > own.first and item.last_episode is None:
             raise ServiceError(
                 "Server", f"the name says that there are several episodes inside: {video.name}",
-                "Pass last_episode, the same number when there is only one",
+                "Pass last_episode. The same number as episode: the name states only this one, as the other files of the series may have it",
             )  # fmt: skip
         if own and not by_plex and own[:3] != (item.season, item.episode, last):
             notes.append(f"{video.name}: the release gives it another number, take this one only if the person has decided so")
@@ -323,9 +327,13 @@ def plan(
         raise ServiceError(
             "Server",
             "some numbers are not free, nothing was done",
-            "Nobody guesses another number. It may be the same episode, then no copy is needed; for its separate sound alone there is "
-            "only_tracks. Otherwise repeat all items at once with allow_replace=true and apply=false, without asking first: nothing is "
-            "changed, and the answer has one table of all replacements. Show it to the person and ask for one agreement to all of it",
+            ("The series has the order of Plex, so these are the same episodes. " if by_plex else "First look which episode the file in the "
+            "way is, by its name or episode_titles. Another episode: the numbers of the release and of Sonarr differ. If Sonarr has yours under "
+            "another number, find it by the title, it goes through import_files; if not, the person names a number or leaves it out. Never "
+            "take a free number only to get past this. The same episode: ")
+            + "no copy is needed if the library has it as good; for its separate sound alone there is only_tracks; for a better file repeat "
+            "all items at once with allow_replace=true and apply=false: nothing is changed, and the answer has one table of all "
+            "replacements. Show it to the person and ask for one agreement to all of it",
             conflicts=busy,
         )
     if mixed := [video for video, source in hosts.items() if source in going]:

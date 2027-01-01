@@ -68,7 +68,7 @@ async def test_texts_and_hints_for_the_agent(agent, stand):
     assert {name for name, tool in tools.items() if not tool.annotations.read_only_hint} == CHANGING
     # Every step in the library tells the whole order of the work.
     steps = {"import_files", "copy_episodes", "join_audio", "rearrange_episodes", "mark_plex_order"}
-    assert {n for n, t in tools.items() if "One work at a time in the whole library" in t.description} == steps
+    assert {n for n, t in tools.items() if "One of these commands works at a time" in t.description} == steps
     assert {n for n, t in tools.items() if t.annotations.destructive_hint} == {"import_files", "update_sonarr_settings", "rearrange_episodes", "copy_episodes"}
     assert all(
         t.description and t.output_schema is None and t.annotations.idempotent_hint is not None for t in tools.values()

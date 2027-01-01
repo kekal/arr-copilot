@@ -2,12 +2,13 @@
 
 import asyncio
 from datetime import UTC, datetime, timedelta
+from pathlib import Path
 
+from .errors import ServiceError
+from .library import Shelf
 from .services import Services
 
 PARALLEL = 6
-# Sonarr compares the numbers of the files with those of TheTVDB, so for such a series its gaps are made up.
-NOT_COUNTED = "not known, the files have the numbers of Plex"
 
 
 def ranges(numbers: list[int]) -> str:
@@ -46,17 +47,44 @@ def by_season(episodes: list[dict]) -> str:
 
 
 def card(series: dict, episodes: list[dict], wanted: list[dict], now: datetime | None = None, by_plex: bool = False) -> dict[str, str]:
-    """`wanted` is the section Wanted of Sonarr: only Sonarr decides what is missing, nothing is worked out here."""
+    """`wanted` is the section Wanted of Sonarr: only Sonarr decides what is missing, nothing is worked out here.
+
+    Sonarr compares the numbers of the files with those of TheTVDB, so for a series with the order of Plex its gaps would be made
+    up: the row has no Missing, and the agent works it out, see WORK_OUT in instructions.py."""
     now = now or datetime.now(UTC)
     # Sonarr does not know the date of some episodes, but the one with a file has certainly come out.
-    aired = [e for e in episodes if e.get("hasFile") or is_aired(series, e, now)]
+    aired = [e for e in episodes if (e.get("hasFile") and not by_plex) or is_aired(series, e, now)]
     title, year = series["title"], series.get("year")
-    return {
+    row = {
         "Series": title if not year or title.endswith(f"({year})") else f"{title} ({year})",
         "Have": newest([e for e in episodes if e.get("hasFile")]) or "nothing",
         "Aired": newest(aired) or "nothing",
-        "Missing": NOT_COUNTED if by_plex else by_season([e for e in wanted if e["seriesId"] == series["id"]]) or "nothing",
     }
+    if by_plex:
+        # Sonarr does not know the files with numbers that TheTVDB does not have.
+        return {"Series": row["Series"], "Aired": f"{row['Aired']}, number of Sonarr"}
+    return row | {"Missing": by_season([e for e in wanted if e["seriesId"] == series["id"]]) or "nothing"}
+
+
+def last_on_disk(services: Services, series: dict) -> str | None:
+    """The last number in the names of the files; None when the server does not see them or cannot read the numbers."""
+    try:
+        home = Path(series["path"])
+        services.media.folder(home.parent)
+        shelf = Shelf(home, series["title"])
+    except (ServiceError, OSError):
+        return None
+    if not shelf.known:
+        return None if shelf.videos else "nothing"
+    season, number = max((n.season > 0, n.season, n.last) for n in shelf.known.values())[1:]
+    return f"S{season}E{number}"
+
+
+async def full_card(services: Services, series: dict, episodes: list[dict], wanted: list[dict], by_plex: bool) -> dict[str, str]:
+    row = card(series, episodes, wanted, by_plex=by_plex)
+    if by_plex and (last := await asyncio.to_thread(last_on_disk, services, series)):
+        row = {"Series": row["Series"], "Have": last, "Aired": row["Aired"]}
+    return row
 
 
 async def cards(services: Services, library: list[dict], wanted: list[dict] | None = None) -> list[dict]:
@@ -70,6 +98,7 @@ async def cards(services: Services, library: list[dict], wanted: list[dict] | No
     async def one(series: dict) -> dict:
         async with gate:
             episodes = await services.sonarr.episodes(series["id"])
-            return {"series_id": series["id"], "card": card(series, episodes, missing, by_plex=series.get("tvdbId") in marked)}
+            row = await full_card(services, series, episodes, missing, series.get("tvdbId") in marked)
+            return {"series_id": series["id"], "card": row}
 
     return list(await asyncio.gather(*(one(series) for series in library)))

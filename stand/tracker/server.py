@@ -173,6 +173,12 @@ class Handler(BaseHTTPRequestHandler):
                 + '"></a></li>'
                 for n, name in enumerate(seasons.get(int(season), []), 1)
             )
+            # Like the real site: the lengths are only in the data of the scripts.
+            facts = "".join(
+                f'{{"link":{{"url":"{base.removeprefix("/en-GB")}/{season}/episode/{n}"}},"facts":[{{"id":"duration","content":"{n}h 5m"}}]}},'
+                for n in range(1, len(seasons.get(int(season), [])) + 1)
+            )
+            body += f"<script>self.__next_f.push([1,{json.dumps(facts)}])</script>"
         self.send(f"<html><body>{body}</body></html>".encode(), "text/html; charset=utf-8")
 
     def guide(self, path, query):

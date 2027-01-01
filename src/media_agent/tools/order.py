@@ -1,6 +1,7 @@
 """plex_order, episode_titles."""
 
 import asyncio
+import logging
 from collections import Counter
 from pathlib import Path, PurePosixPath
 from typing import Annotated, Any
@@ -20,6 +21,7 @@ from ..titles import simple
 from ..torrent import VIDEO
 from .search import READ
 
+log = logging.getLogger(__name__)
 STEP = 3
 MAX_PAGES = 4
 # Seven lines of a picture, one episode on it.
@@ -75,11 +77,13 @@ async def order(services: Services, job: Job, url: str, wanted: list[int], serie
         raise ServiceError("Plex", f"has no such seasons: {missing}", "Choose from the list", seasons=known)
     chosen = sorted(set(wanted)) or known
     found: dict[int, dict[int, str]] = {}
+    minutes: dict[int, dict[int, int]] = {}
     problems = []
     for season in chosen:
         job.update("reading_order", read=len(found), total=len(chosen))
         try:
             found[season] = await services.plex.episodes(slug, season)
+            minutes[season] = await services.plex.minutes(slug, season)
             gaps = sorted(set(range(1, max(found[season]) + 1)) - set(found[season]))
             untitled = [n for n, title in found[season].items() if not title]
             if gaps and season:
@@ -99,7 +103,10 @@ async def order(services: Services, job: Job, url: str, wanted: list[int], serie
         {
             "season": season,
             "episodes": [
-                {"episode": number, "title": title or None, **beside.get((season, number), {})}
+                {
+                    "episode": number, "title": title or None, "minutes": minutes.get(season, {}).get(number),
+                    **beside.get((season, number), {}),
+                }
                 for number, title in episodes.items()
             ],
         }
@@ -112,8 +119,14 @@ async def order(services: Services, job: Job, url: str, wanted: list[int], serie
             if set(found) == set(known)
             else ", among the seasons that were read: another season of Plex may have the same title"
         )
-        + ". file is the number in the name of the file in the library, release the number the episode had in the release it was "
-        "imported from. "
+        + ". file is the number in the name of the file in the library, minutes the length of the episode in Plex, file_minutes that of the "
+        "file. "
+        + (
+            "No file: the episode is missing, or it lies in the file before it, when file_minutes there is as long as both episodes together. "
+            if result["sonarr"]["episodes_by_plex"]
+            else "In this series the file is found through sonarr, so without sonarr there is no file here, even when it is on the disk. "
+        )
+        + "release is the number the episode had in the release it was imported from. "
         + (
             "files_without_a_pair are in the library, but nothing tells which episode of Plex they are. "
             if set(found) == set(known) and not result["sonarr"]["problem"]
@@ -141,6 +154,7 @@ async def compare(
     replaced = without_their_import(history)
     # The number of an episode and the names of its files.
     files: dict[tuple[int, int], set[str]] = {}
+    paths: dict[tuple[int, int], Path] = {}
     texts: dict[tuple[int, int], str] = {}
     unread: list[str] = []
     problem = None
@@ -150,19 +164,21 @@ async def compare(
         for path, n in shelf.known.items():
             for episode in range(n.first, n.last + 1):
                 files.setdefault((n.season, episode), set()).add(path.name)
+                paths.setdefault((n.season, episode), path)
                 # A file with several episodes is one file in every row.
                 texts[n.season, episode] = f"S{n.season}E{n.first}" + (f"-{n.last}" if n.last > n.first else "")
         unread = shelf.unread()
     except ServiceError as error:
         problem = f"The files on the disk are not known: the server {error.reason}. {error.next_step}"
     beside: dict[tuple[int, int], dict[str, str | None]] = {}
-    used, foreign = set(), []
+    used: dict[tuple[int, int], tuple[int, int]] = {}
+    foreign = []
     for season, episodes in plex.items():
         for number in episodes:
             own = pairs.get((season, number))
             place = (season, number) if by_plex else (own["seasonNumber"], own["episodeNumber"]) if own else None
             if place in files:
-                used.add(place)
+                used[season, number] = place
                 if own and (own["id"] not in releases or own["id"] in replaced) and not by_plex:
                     foreign.append(own)
             beside[season, number] = {
@@ -170,7 +186,10 @@ async def compare(
                 "file": texts.get(place),
                 "release": releases.get(own["id"]) if own else None,
             }
-    names = set().union(*(files[place] for place in used))
+    long = await file_minutes(services, series_id, sorted({paths[place] for place in used.values()}))
+    for row, place in used.items():
+        beside[row]["file_minutes"] = long.get(paths[place])
+    names = set().union(*(files[place] for place in used.values()))
     return beside, {
         "title": series["title"],
         "year": series.get("year"),
@@ -180,7 +199,49 @@ async def compare(
         # Put there by a person or by copy_episodes, so the number may mean another episode than in Sonarr.
         "files_sonarr_did_not_import": by_season(foreign),
         "problem": problem,
+        "without_length": some(sorted((p.name for p in {paths[place] for place in used.values()} - long.keys()), key=natural)) or None,
     }
+
+
+async def file_minutes(services: Services, series_id: int, paths: list[Path]) -> dict[Path, int]:
+    """The length of the files. Sonarr knows it for its own ones, the others are opened, each of them once."""
+    found: dict[Path, int] = {}
+    stated = {f.get("path"): f for f in await services.sonarr.episode_files(series_id)}
+    unknown: dict[str, tuple[Path, tuple]] = {}
+    for path in paths:
+        try:
+            state = await asyncio.to_thread(path.stat)
+        except OSError:
+            continue
+        key = (str(path), state.st_size, state.st_mtime_ns)
+        file = stated.get(str(path)) or {}
+        seconds = services.lengths.get(key)
+        # After a replacement Sonarr may still remember the old file under this name.
+        if seconds is None and file.get("size") == state.st_size:
+            seconds = clock_seconds((file.get("mediaInfo") or {}).get("runTime"))
+        if seconds:
+            found[path] = round(seconds / 60)
+        else:
+            unknown[str(path)] = path, key
+    for name, seconds in (await frames.lengths(list(unknown))).items():
+        path, key = unknown.pop(name)
+        services.lengths[key] = seconds
+        found[path] = round(seconds / 60)
+    if unknown:
+        # The table is useful without them too.
+        log.warning("The length of %d files could not be read, the first one is %s", len(unknown), next(iter(unknown)))
+    return found
+
+
+def clock_seconds(text: str | None) -> int | None:
+    """"23:04" and "1:02:03" of Sonarr."""
+    parts = (text or "").split(".")[0].split(":")
+    if not all(part.isdigit() for part in parts):
+        return None
+    seconds = 0
+    for part in parts:
+        seconds = seconds * 60 + int(part)
+    return seconds
 
 
 def numbers_in_releases(history: list[dict]) -> dict[int, str]:

@@ -14,7 +14,7 @@ from mcp_types import CallToolResult, TextContent, ToolAnnotations
 from pydantic import Field
 
 from .. import facts, gate, instructions
-from ..cards import card, cards
+from ..cards import cards, full_card
 from ..compact import human_size
 from ..errors import ServiceError
 from ..jobs import MAX_WAIT, Job
@@ -160,7 +160,7 @@ def register(mcp: MCPServer, services: Services) -> None:
     @tool("search_start", ToolAnnotations(read_only_hint=True, destructive_hint=False, idempotent_hint=False))
     async def search_start(
         series_id: SeriesId,
-        season: Annotated[int, Field(ge=0)],
+        season: Annotated[int, Field(ge=0, description="The season in Sonarr, 0 for specials")],
         source: Annotated[
             Literal["auto", "sonarr", "jackett"],
             Field(description="auto: Sonarr first, Jackett after an empty answer or an error"),
@@ -199,10 +199,10 @@ def register(mcp: MCPServer, services: Services) -> None:
     @tool("job_status", READ)
     async def job_status(
         ctx: Context,
-        job_id: str,
+        job_id: Annotated[str, Field(description="From the answer of the command that goes on")],
         wait_seconds: Annotated[int, Field(ge=0, le=40, description="How long to wait for changes")] = 0,
         offset: Annotated[int, Field(ge=0, description="The release to start the result from")] = 0,
-        limit: Annotated[int, Field(ge=1, le=50)] = 50,
+        limit: Annotated[int, Field(ge=1, le=50, description="How many releases in one answer")] = 50,
     ) -> CallToolResult:
         try:
             job = services.jobs.get(job_id)
@@ -216,7 +216,7 @@ def register(mcp: MCPServer, services: Services) -> None:
     async def release_details(
         ctx: Context,
         job_id: Annotated[str, Field(description="The job from search_start")],
-        release_ids: Annotated[list[str], Field(min_length=1, max_length=MAX_DETAILS)],
+        release_ids: Annotated[list[str], Field(min_length=1, max_length=MAX_DETAILS, description="From the result of this job")],
         full_text: Annotated[
             bool, Field(description="A longer piece of the description, when it ends with an ellipsis and data is missing")
         ] = False,
@@ -245,6 +245,10 @@ async def overview(
             }
             if followed := await gate.by_plex(services):
                 result["episodes_by_plex"] = followed
+                result["hint"] = (
+                    "The series in episodes_by_plex have the numbers of Plex, so Sonarr cannot count their gaps and their cards have no "
+                    "Missing: write \"order of Plex\" in this column, and in Have too if it is not there. What is missing in them is a work of its own, see wanted"
+                )
             if offset + LIBRARY_PAGE < len(library):
                 result["next_offset"] = offset + LIBRARY_PAGE
             return result
@@ -282,12 +286,9 @@ async def overview(
     by_plex = (await gate.remembered(services, series))["by_plex"]
     result = {
         "series_id": series["id"],
-        "card": card(series, every, missing, by_plex=by_plex),
+        "card": await full_card(services, series, every, missing, by_plex),
         "episodes_by_plex": by_plex,
-        "order": "The files have the numbers of Plex, so what Sonarr says about episodes, files and gaps of this series is not reliable: "
-        "take plex_order with series_id. import_files and join_audio are closed, what is new goes through copy_episodes"
-        if by_plex
-        else None,
+        "missing": f"The card has no Missing. Only when the person wants to know it: {instructions.WORK_OUT}" if by_plex else None,
         "tvdb_id": series.get("tvdbId"),
         "title": series["title"],
         "other_titles": list(dict.fromkeys(t["title"] for t in series.get("alternateTitles") or []))[:15],
@@ -320,7 +321,13 @@ def profile_usage(profiles: list[dict], library: list[dict]) -> list[dict]:
 
 async def wanted_list(services: Services) -> dict:
     """The section Wanted of Sonarr as it is, one row per series, the newest missing episode first."""
-    records, library = await asyncio.gather(services.sonarr.wanted(), services.sonarr.series())
+    every, library, marked = await asyncio.gather(
+        services.sonarr.wanted(), services.sonarr.series(), asyncio.to_thread(services.orders.by_plex)
+    )
+    # Sonarr counts by other numbers than these files have: it may see gaps where there are none, and the other way round.
+    followed = [s for s in library if s.get("tvdbId") in marked]
+    apart = {s["id"] for s in followed}
+    records = [r for r in every if r["seriesId"] not in apart]
     latest: dict[int, str] = {}
     for record in records:
         latest[record["seriesId"]] = max(latest.get(record["seriesId"], ""), record.get("airDateUtc") or "")
@@ -328,11 +335,20 @@ async def wanted_list(services: Services) -> dict:
     return {
         "episodes_total": len(records),
         "series_total": len(shown),
-        "episodes_by_plex": await gate.by_plex(services),
         "wanted": await cards(services, shown, records),
-        "hint": "Show the whole table and ask which series to start with"
-        if shown
-        else "The section Wanted is empty: Sonarr has everything it monitors",
+        "by_plex": await cards(services, sorted(followed, key=lambda s: s["title"]), records),
+        "how": instructions.WORK_OUT if followed else None,
+        "hint": (
+            "The answer is not complete yet: work out Missing for the series in by_plex as how says, then show one table of wanted and "
+            "by_plex. Only if there are more than three of them, show wanted first and ask which ones to work out. "
+            if followed
+            else ""
+        )
+        + (
+            "Show the whole table and ask which series to start with"
+            if shown or followed
+            else "The section Wanted is empty: Sonarr has everything it monitors"
+        ),
     }
 
 

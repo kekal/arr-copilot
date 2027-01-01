@@ -49,6 +49,8 @@ class Services:
     media: Media = field(init=False)
     names: Names = field(init=False)
     orders: Orders = field(init=False)
+    # Seconds of videos by path, size and time, see tools/order.py: a file is opened once.
+    lengths: dict[tuple, float] = field(default_factory=dict)
     # Something the person has to know whatever they ask about, see gate.py.
     attention: str | None = None
 
