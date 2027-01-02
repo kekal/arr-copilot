@@ -1,7 +1,7 @@
 """grab_release, downloads, add_series."""
 
 import asyncio
-from datetime import UTC, datetime
+from datetime import datetime
 from typing import Annotated, Any, Literal
 
 from mcp.server.mcpserver import Context, MCPServer
@@ -478,7 +478,7 @@ def already_there(torrent: dict, category: str, with_category: bool = True) -> d
 
 
 def added_on(seconds: int | None) -> str | None:
-    return f"{datetime.fromtimestamp(seconds, UTC):%d.%m.%Y %H:%M} UTC" if seconds and seconds > 0 else None
+    return f"{datetime.fromtimestamp(seconds):%d.%m.%Y %H:%M}" if seconds and seconds > 0 else None
 
 
 def download_fact(torrent: dict) -> dict:

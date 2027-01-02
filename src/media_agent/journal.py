@@ -2,7 +2,7 @@
 
 import logging
 from collections import deque
-from datetime import UTC, datetime
+from datetime import datetime
 
 from .compact import Redactor
 
@@ -22,7 +22,7 @@ class Journal(logging.Handler):
         try:
             self.records.append(
                 {
-                    "time": datetime.fromtimestamp(record.created, UTC),
+                    "time": datetime.fromtimestamp(record.created).astimezone(),
                     "level": record.levelname,
                     "from": record.name.removeprefix("media_agent.").replace("__main__", "main"),
                     "message": self._redactor.log_text(self._plain.format(record)),

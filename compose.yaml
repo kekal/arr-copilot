@@ -14,6 +14,8 @@ services:
     volumes:
       # The cookies of sites, the Russian titles that were found, and which series have the order of Plex.
       - memory:/state
+      # The time zone of this machine, for the times in the log and in the answers.
+      - /etc/localtime:/etc/localtime:ro
       # The videos. The paths inside are those of Sonarr and qBittorrent.
       - ${TV_FOLDER:-no-tv}:/tv
       - ${DOWNLOADS_FOLDER:-no-downloads}:/downloads:ro

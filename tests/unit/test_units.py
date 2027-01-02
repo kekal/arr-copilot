@@ -209,6 +209,24 @@ def test_log_lines_hide_the_keys_of_trackers():
     assert parts == "2026-01-01 00:00:00 INFO hash " + "a" * 40
 
 
+def test_times_are_those_of_the_container(monkeypatch):
+    """Our own times and numbers of seconds are local, what another service has written stays as it is."""
+    monkeypatch.setenv("TZ", "CET-1CEST,M3.5.0,M10.5.0/3")
+    time.tzset()
+    try:
+        assert grab_module.added_on(1_767_225_600) == "01.01.2026 01:00" and grab_module.added_on(1_782_864_000) == "01.07.2026 02:00"
+        record = {"level": "Info", "from": "", "message": "m"}
+        own = line(record | {"time": datetime.fromtimestamp(1_767_225_600).astimezone()}, Redactor())
+        foreign = line(record | {"time": datetime(2026, 1, 1, tzinfo=UTC), "written": "2026-01-01T00:00:00Z"}, Redactor())
+        assert own.startswith("2026-01-01 01:00:00 INFO") and foreign.startswith("2026-01-01T00:00:00Z INFO")
+        journal = Journal(Redactor())
+        journal.emit(logging.makeLogRecord({"name": "x", "levelname": "INFO", "msg": "x", "created": 1_767_225_600}))
+        assert f"{journal.records[0]['time']:%H:%M}" == "01:00"
+    finally:
+        monkeypatch.undo()
+        time.tzset()
+
+
 def test_journal_keeps_the_error_without_keys():
     redactor = Redactor()
     redactor.add("secret-key")
@@ -2556,7 +2574,7 @@ async def test_a_release_kept_apart_is_not_offered_for_the_import():
     torrent["category"] = "films"
     hint = (await change_files(services, "h", ["a/2.mkv"], []))["hint"]
     assert "category of the person" in hint and "pending_imports" not in hint
-    assert grab_module.added_on(1_767_225_600) == "01.01.2026 00:00 UTC" and grab_module.added_on(-1) is None
+    assert grab_module.added_on(-1) is None
     services.config.sonarr_category, services.sonarr = "", SimpleNamespace(download_clients=refuse)
     assert "did not answer" in (await change_files(services, "h", ["a/2.mkv"], []))["hint"]
     # When Sonarr itself watches the name of our label, nothing is hidden from it.
