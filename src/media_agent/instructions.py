@@ -460,7 +460,7 @@ TOOLS = {
     "downloads": (
         READ_GUIDE
         + "Shows how downloads are going, and with hash the names of the files of one of them, which copy_episodes and choose_files "
-        "need; added is the time when the download was started. Without hash it lists the torrents of Sonarr and, with past_sonarr, those of grab_release with with_category=false. Finished "
+        "need; added is the local time when the download was started. Without hash it lists the torrents of Sonarr and, with past_sonarr, those of grab_release with with_category=false. Finished "
         "ones are only counted, active_only=false lists them too, also after they came to the library, because they are being seeded. Other "
         "torrents are shown only with their hash: those with a category of the person, and those without any, as an earlier version of "
         "grab_release left them.\n"

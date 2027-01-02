@@ -6,7 +6,7 @@ MCP server that lets an AI agent search, download and import series through Sona
 
 | What | Requirement |
 | --- | --- |
-| Server | Docker with Compose, on the machine that runs the services |
+| Server | Docker with Compose, on the machine that runs the services. The time zone comes from the file `/etc/localtime` of this machine, without it the container does not start |
 | Sonarr | Port 8989, "Rename Episodes" is on |
 | Jackett | Port 9117, trackers are set up |
 | qBittorrent | Port 8080, the same inside and outside the container |

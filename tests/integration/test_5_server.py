@@ -83,6 +83,8 @@ async def test_the_container_is_locked_down(stand):
     assert info["HostConfig"]["CapDrop"] == ["ALL"] and "no-new-privileges:true" in info["HostConfig"]["SecurityOpt"]
     # The only place that stays is for the cookies of sites and the Russian titles.
     assert [m["Destination"] for m in sorted(info["Mounts"], key=lambda m: m["Destination"]) if m["RW"]] == ["/data", "/state"]
+    # The time zone is that of the machine.
+    assert "/etc/localtime" in [m["Destination"] for m in info["Mounts"]]
 
 
 async def test_restart_forgets_jobs_but_not_the_client(agent, stand, dark):
